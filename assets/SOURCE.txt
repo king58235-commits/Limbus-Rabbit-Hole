@@ -1,0 +1,3 @@
+來源：https://github.com/KIYI671/AhabAssistantLimbusCompany
+commit：e7ac8f517844728b7dd2d41b3757ff921becb091
+授權：AGPL-3.0（見原專案 LICENSE）

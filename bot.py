@@ -1,0 +1,1145 @@
+"""兔子洞鏡牢輔助。預設「試跑」只印出打算點哪裡；加 --live 才會真的點擊。
+
+  python bot.py --once    判斷一次目前畫面
+  python bot.py           持續觀察（不點擊）
+  python bot.py --live    實際操作，按 F8 停止
+"""
+import argparse
+import ctypes
+import re
+import sys
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+import event
+import heal
+import theme_pack
+import control
+import nodes
+import window_capture as win
+from floor_reward import best_card, read_cards, is_selected
+from ocr import read, find_ego_card, read_price
+from vision import find, find_all, load_gray, match, template
+
+STOP_KEY = 0x77  # F8（F12 是 Steam 截圖鍵，避開）
+MAX_IDLE = 12    # 秒； 認得畫面但沒動作時，看幾次才停
+SKIP_CLICKS = 6  # 事件劇情要點很多下，一次連點
+PARK = (1900, 600)  # 點完把游標移開，免得按鈕的滑過效果讓範本認不出來
+MAX_REPEAT = 3   # 同一畫面做了幾次還沒變就停下
+MAX_UNKNOWN = 90  # 秒； 連續認不出畫面幾次才停（換場、載入中會暫時認不出）
+# 認畫面的相似度門檻。門的圖示很小，縮放取整後實測只有 0.887
+THRESHOLD = {"節點資訊": 0.82, "地圖（縮太遠）": 0.82, "事件": 0.8, "樓層結算獎勵": 0.85}
+
+# 下一個節點相對於公車的位置（1080p）
+ROADS = {"上": (375, -283), "中": (375, 37), "下": (375, 357)}
+STEPS = [(375, -320), (375, 0), (375, 320)]  # 節點到下一欄節點的位置
+WARNING_RATIO = 0.05  # 危險節點外圈的黃色比例；實測危險 0.09 以上、一般 0
+# 節點種類 -> 優先分數，越大越優先
+NODE_SCORE = {"shop": 3, "event": 3, "battle": 2, "boss_battle": 2, "focused_encounter": 1,
+              "risky_encounter": 0, "abnormality_focused_encounter": 0}
+# 攻略要避開的：精銳遭遇戰、異想體遭遇戰
+DANGEROUS = ("risky_encounter", "abnormality_focused_encounter")
+NODE_RADIUS = 110  # 模型框的中心離節點位置多近才算同一個
+
+# 遭遇戰獎勵卡的挑選順序。攻略沒寫，先拿經費給商店用，可自行調整
+REWARD_PRIORITY = ["gain_cost_and_ego", "gain_cost", "gain_ego",
+                   "gain_starlight", "gain_ego_resource"]
+
+
+def selection_count(color, top, bottom, left, right):
+    """讀「已選/可選」計數（例如 0/2），讀不到回傳 None。"""
+    result = read(color[top:bottom, left:right])
+    found = re.search(r"(\d)\s*/\s*(\d)", " ".join(result.txts or ()))
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def reward_card(screen, color):
+    """選滿可選張數才按確認。沒選滿就按確認會跳提示框，按下去等於放棄剩下的次數。"""
+    count = selection_count(color, 150, 260, 1290, 1600)
+    if not count:
+        return None
+    selected, limit = count
+    if selected == limit:
+        # 只找按鈕列，提示框上長得一樣的「确认」不在這個範圍
+        confirm = find(screen[755:830], "share/mirror/get_reward_card/get_reward_card_confirm_assets.png")
+        return [("確認", (confirm[0], confirm[1] + 755))] if confirm else None
+    if selected:
+        print(f"  只選到 {selected}/{limit} 張，請手動選完")
+        return None
+    cards = []
+    for name in REWARD_PRIORITY:
+        cards += [(f"選獎勵卡 {name}", point) for point in
+                  find_all(screen, f"share/mirror/get_reward_card/{name}.png")]
+    if len(cards) < limit:
+        print(f"  可以選 {limit} 張，但只認得 {len(cards)} 張，請手動選")
+        return None
+    return cards[:limit]
+
+
+def road_is_lit(color, start, end):
+    """公車到右方節點之間有沒有連線。連線顏色隨樓層主題改變，所以只看它比兩旁背景亮。"""
+    height, width = color.shape[:2]
+    direction = np.subtract(end, start).astype(float)
+    normal = np.array([-direction[1], direction[0]]) / np.linalg.norm(direction)
+    hits = total = 0
+    for t in np.linspace(0.3, 0.7, 20):
+        points = np.round(start + direction * t + normal * np.arange(-25, 26)[:, None]).astype(int)
+        points = points[(points >= 0).all(1) & (points[:, 0] < width) & (points[:, 1] < height)]
+        if len(points) == 0:
+            continue
+        brightness = color[points[:, 1], points[:, 0]].max(axis=1).astype(int)
+        total += 1
+        hits += bool(brightness.max() - np.median(brightness) > 50)
+    return total > 0 and hits / total >= 0.6
+
+
+def node_kind(found, center):
+    """模型在這個位置認到的節點種類，沒有則 None。"""
+    near = [(abs(x - center[0]) + abs(y - center[1]), kind) for kind, (x, y), _ in found
+            if abs(x - center[0]) < NODE_RADIUS and abs(y - center[1]) < NODE_RADIUS]
+    return min(near)[1] if near else None
+
+
+def is_dangerous(color, node, found):
+    """精銳、異想體遭遇戰外圈有黃色 WARNING 光環。避開上方的金幣圖示和水平連線。"""
+    kind = node_kind(found, node)
+    if kind:
+        return kind in DANGEROUS
+    # 模型沒認到時，退回看光環顏色
+    x, y = node
+    top, left = max(y - 115, 0), max(x - 115, 0)
+    hsv = cv2.cvtColor(color[top:y + 116, left:x + 116], cv2.COLOR_BGR2HSV)
+    yy, xx = np.mgrid[:hsv.shape[0], :hsv.shape[1]]
+    dx, dy = xx + left - x, yy + top - y
+    radius = np.hypot(dx, dy * 1.15)
+    ring = (radius >= 65) & (radius <= 100) & (dy > -30) & (np.abs(dy) > 14)
+    if not ring.any():
+        return False
+    hue, saturation, value = (hsv[..., i][ring].astype(int) for i in range(3))
+    yellow = (hue >= 18) & (hue <= 36) & (saturation > 150) & (value > 70)
+    return bool(yellow.mean() > WARNING_RATIO)
+
+
+def least_danger(screen, color, node, found, seen=None):
+    """從這個節點往右走到畫面邊緣，最少還要碰到幾個危險節點。"""
+    seen = {} if seen is None else seen
+    if node not in seen:
+        height, width = screen.shape
+        results = []
+        for dx, dy in STEPS:
+            after = (node[0] + dx, node[1] + dy)
+            if (0 < after[0] < width - 60 and 0 < after[1] < height - 150
+                    and road_is_lit(color, node, after)):
+                results.append(is_dangerous(color, after, found)
+                               + least_danger(screen, color, after, found, seen))
+        seen[node] = min(results, default=0)
+    return seen[node]
+
+
+BUS_TARGET = (220, 530)  # 公車想放的位置：三條路都不被上下的介面蓋住，右邊看得最遠
+BUS_TOLERANCE = 110
+MAX_NODE_CLICKS = 3      # 點了節點卻一直還在地圖上，幾次後停
+node_clicks = 0
+MAX_MAP_DRAGS = 2        # 地圖拉到邊界就拉不動了，試幾次後照目前的位置判斷
+map_drags = 0
+
+
+def drag_map(hwnd, delta):
+    """按住地圖拖動，邊拖邊看公車實際移到哪，到位就放開。
+
+    游標只能在地圖範圍內移動，一次拖不到的距離由下一次繼續。"""
+    def clamp(value, low, high):
+        return int(max(low, min(high, value)))
+
+    dx, dy = delta
+    # 起點選在移動方向的另一端，才有最長的拖曳距離
+    pointer = [1600 if dx < 0 else 320, clamp(540 - dy // 2, 250, 830)]
+    control.require_ready(hwnd)
+    control.move_to(hwnd, *pointer)
+    pause(0.2)
+    control.button_down(hwnd)
+    try:
+        pause(0.2)
+        last, stuck = None, 0
+        for _ in range(10):
+            bus = find(grab(hwnd)[0], "share/mirror/mybus_default_distance.png")
+            if not bus:
+                break  # 看不到公車就不要再拖
+            error = (BUS_TARGET[0] - bus[0], BUS_TARGET[1] - bus[1])
+            if max(abs(error[0]), abs(error[1])) <= BUS_TOLERANCE // 2:
+                break
+            stuck = stuck + 1 if last and abs(bus[0] - last[0]) + abs(bus[1] - last[1]) < 8 else 0
+            if stuck >= 2:
+                break  # 地圖到邊界了，或拖曳沒被收到
+            last = bus
+            target = [clamp(pointer[0] + clamp(error[0], -250, 250), 200, 1720),
+                      clamp(pointer[1] + clamp(error[1], -150, 150), 220, 870)]
+            if target == pointer:
+                break  # 游標到邊了
+            for step in range(1, 11):
+                control.move_to(hwnd, pointer[0] + (target[0] - pointer[0]) * step / 10,
+                                pointer[1] + (target[1] - pointer[1]) * step / 10)
+                time.sleep(0.02)
+            pointer = target
+            pause(0.25)
+        pause(0.3)  # 放開前停一下，避免地圖因慣性繼續滑
+    finally:
+        control.button_up(hwnd)
+
+
+def map_screen(screen, color):
+    global buying
+    buying = False
+    global map_drags
+    bus = find(screen, "share/mirror/mybus_default_distance.png")
+    height, width = screen.shape
+    offset = (BUS_TARGET[0] - bus[0], BUS_TARGET[1] - bus[1])
+    if max(abs(offset[0]), abs(offset[1])) > BUS_TOLERANCE and map_drags < MAX_MAP_DRAGS:
+        return [("拉地圖", offset)]
+    found = nodes.detect(color)
+    options = []
+    for direction, (dx, dy) in ROADS.items():
+        node = (bus[0] + dx, bus[1] + dy)
+        if 0 < node[0] < width and 0 < node[1] < height and road_is_lit(color, bus, node):
+            kind = node_kind(found, node)
+            here = is_dangerous(color, node, found)
+            later = least_danger(screen, color, node, found)
+            # 整條路碰到的危險節點越少越好，再比節點種類
+            rank = (-(here + later), NODE_SCORE.get(kind, 1))
+            print(f"  {direction}：{kind or '種類不明'}，危險節點 {here + later}"
+                  f"{'（本身就是）' if here else ''}")
+            options.append((rank, direction, kind, node))
+    if not options:
+        return None
+    rank, direction, kind, node = max(options, key=lambda option: option[0])
+    if rank[0] < 0:
+        print("  每條路都避不掉精銳／異想體遭遇戰，建議放棄這一局（程式不會自己按放棄）")
+        return None
+    return [(f"點{direction}方節點（{kind or '種類不明'}）", node)]
+
+
+def node_popup(screen, color):
+    door = find(screen, "share/mirror/road_in_mir/enter_assets.png", THRESHOLD["節點資訊"])
+    return [("進入節點", door)]
+
+
+# 買飾品的進度。只有自己點過飾品後，才會按購買和確認，避免誤按別的對話框
+buying = False
+
+
+REFRESH_MAX_PRICE = 30  # 刷新價格到這個數字以內還會刷，45 以上不付
+REFRESH_LIMIT = 6       # 保險：價格讀錯時，一間店最多刷幾次
+REFRESH_PRICE_BOX = (1455, 222, 1545, 252)
+
+HEAL_FLOORS = (4, 5)
+STAY_FLOORS = (4, 5)     # 這幾層不自動離開：第 4 層合成強化；第 5 層治療後停下
+refreshes = 0    # 目前這間店刷了幾次
+leaving = False  # 按過「離開」，下一個確認框才可以按
+
+
+# 記住目前樓層，程式重開也還在
+FLOOR_FILE = Path(__file__).with_name("floor.txt")
+
+
+def current_floor():
+    try:
+        return int(FLOOR_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def unsold_tier3(screen, color):
+    """回傳第一件還沒買過的 3 級飾品位置。買過的徽章還在，但上方多了「已购买」。"""
+    badges = find_all(screen, "share/mirror/shop/level_III_to_buy.png", 0.82)
+    if not badges:
+        return None
+    result = read(color)
+    sold = [box.mean(axis=0) for box, text in zip(result.boxes, result.txts) if "已购" in text]
+    for x, y in badges:
+        if not any(-40 < sx - x < 100 and -70 < sy - y < 20 for sx, sy in sold):
+            return x, y
+    return None
+
+
+def shop(screen, color):
+    """有 3 級飾品就買；沒有就刷新，刷新太貴就離開。"""
+    global buying, refreshes, leaving
+    # 使用者規定：第 4、5 層先治療，再買飾品和刷新
+    if current_floor() in HEAL_FLOORS and not heal.sanity_full(color):
+        return [("治療浮士德（理智未滿 45）", heal.HEAL_BUTTON)]
+    tier3 = unsold_tier3(screen, color)
+    if tier3:
+        buying = True
+        return [("點 3 級飾品", tier3)]
+    price = read_price(color, REFRESH_PRICE_BOX)
+    if price is None:
+        print("  讀不到刷新價格")
+        return None
+    # 免費時的「0」常被讀成其他單一數字；個位數一律當作很便宜
+    print(f"  沒看到 3 級飾品，刷新價格讀到 {price}")
+    if price <= REFRESH_MAX_PRICE and refreshes < REFRESH_LIMIT:
+        button = find(screen, "share/mirror/shop/refresh_assets.png", 0.8)
+        if not button:
+            return None
+        return [(f"刷新（第 {refreshes + 1} 次）", button)]
+    if current_floor() in STAY_FLOORS:
+        sys.exit(f"【預定停下，不是當掉】第 {current_floor()} 層商店：請合成或回理智，"
+                 "自己按「離開」後再重跑。")
+    leaving = True
+    return [("離開商店", find(screen, "zh_cn/mirror/shop/leave_assets.png"))]
+
+
+def leave_confirm(screen, color):
+    global leaving, refreshes
+    if not leaving:
+        return None
+    leaving, refreshes = False, 0
+    return [("確認離開",
+             find(screen, "share/mirror/shop/leave_shop_confirm_assets.png"))]
+
+
+BUTTON_TOP, BUTTON_BOTTOM = 650, 820  # 購買視窗按鈕列
+
+
+def purchase_popup(screen, color):
+    if not buying:
+        return None
+    # 標題「购买E.G.O饰品」也會比中按鈕範本，只在按鈕那一帶找
+    button = find(screen[BUTTON_TOP:BUTTON_BOTTOM], "zh_cn/mirror/shop/purchase_assets.png")
+    if not button:
+        return None
+    return [("購買", (button[0], button[1] + BUTTON_TOP))]
+
+
+def gift_obtained(screen, color):
+    # 很多對話框的「确认」長得一樣，看到標題寫著獲得飾品才按
+    title = read(color[235:315, 600:1300])
+    if "饰品" not in "".join(title.txts or ()) or "获得" not in "".join(title.txts or ()):
+        return None
+    return [("確認取得飾品",
+             find(screen, "share/mirror/road_in_mir/ego_gift_get_confirm_assets.png"))]
+
+
+def team_screen(screen, color):
+    """戰鬥前編隊：使用者平常直接開打，不改隊伍。連續戰和一般戰的按鈕不同。"""
+    for name in ("chaim_to_battle_assets", "normal_to_battle_assets"):
+        button = find(screen, f"zh_cn/battle/{name}.png")
+        if button:
+            return [("開始戰鬥", button)]
+    return None
+
+
+HOLD_SECONDS = 1.2          # 長按多久
+PORTRAIT = (908, 995)       # 單人出戰時浮士德頭像的位置
+SANITY_BOX = (915, 1022, 957, 1054)  # 頭像右下的理智值
+DEBUG_DIR = Path(__file__).with_name("debug")
+TURN_BOX = (75, 88, 145, 132)   # 左上角回合數
+# 第 2 回合有兩個技能欄，版面左右展開
+TURN2_PORTRAIT = (850, 995)
+TURN2_SANITY_BOX = (857, 1022, 899, 1054)
+TURN2_CARDS = [(852, 868), (965, 868)]  # 兩欄下排的技能卡
+WARNING_MARK = (742, 455, 1165, 522)  # 放棄獎勵提示框的文字
+WARNING_CANCEL = (803, 700)
+EGO_LIST_MARK = (440, 832, 562, 862)  # EGO 清單左下的「抗性信息」
+TEMPLATE_DIR = Path(__file__).with_name("templates")  # 自己從遊戲畫面裁的範本
+EGO_MARKS = {"ego_label": (893, 784, 924, 801), "start_sign": (1006, 744, 1066, 767),
+             "ego_label_normal": (897, 810, 920, 825),
+             "overclock": (864, 888, 954, 908)}
+
+
+_told = set()
+
+
+def tell_once(message):
+    """同一句話只印一次，免得洗版。"""
+    if message not in _told:
+        _told.add(message)
+        print(message)
+
+
+def is_floor4_boss(screen):
+    """認背景門上的徽章。名字會被技能欄蓋住、頭目本體一直在動，都不可靠。
+    實測：是這個頭目 0.8~1.0，其他畫面最高 0.39。"""
+    image = load_gray(TEMPLATE_DIR / "boss4_bg_door.png")
+    area = screen[0:760, 200:1600]
+    return any(match(area, cv2.resize(image, None, fx=k, fy=k))[0] >= 0.7
+               for k in (1.0, 0.95, 1.05, 0.9, 1.1))
+
+
+def battle_select(screen, color):
+    """只回傳頭像位置；開 EGO 之後的步驟在 run_battle。"""
+    if current_floor() in (4, 5):
+        # 只有使用者確認過打法的頭目才自動打
+        if not find(screen, "share/battle/gear_right.png") and not ego_ready(color):
+            return None
+        # 第 5 層的戰鬥打法和第 4 層一樣（使用者指定），不必認是哪個頭目
+        if current_floor() == 4 and not is_floor4_boss(screen):
+            tell_once(f"  第 {current_floor()} 層這場戰鬥的打法還沒設定，請手動打")
+            return None
+        if ego_ready(color):
+            return [("EGO 已選好，按 Enter", PORTRAIT)]
+        turn = read_price(color, TURN_BOX)
+        if turn == 2:
+            return [("頭目第 2 回合", TURN2_PORTRAIT)]
+        if turn != 1:
+            print(f"  頭目第 {turn} 回合的打法還沒設定，請手動打")
+            return None
+        return [("頭目戰：正常使用空洞", PORTRAIT)]
+    # 侵蝕時只要 START 亮著就是選好了
+    if (ego_ready(color) or (start_lit(color) and is_corroded(color))
+            or focused_ego_selected(screen, color)):
+        return [("EGO 已選好，按 Enter", PORTRAIT)]
+    # 右側齒輪出現才是真的可以選招；攻擊動畫中也認得到「胜率」。
+    # 左側齒輪在頭目戰長得不一樣，不能拿來判斷
+    if not find(screen, "share/battle/gear_right.png"):
+        return None
+    return [("長按浮士德頭像開 EGO", PORTRAIT)]
+
+
+deselected = []  # 取消過一次選錯的卡
+
+
+def floor_reward(screen, color):
+    global buying
+    cards = read_cards(color)
+    refuse = find(screen, "zh_cn/mirror/road_in_mir/refuse_gift_assets.png", 0.85)
+    if not cards or not refuse:
+        return None
+    confirm = ("選擇", (refuse[0] + 282, refuse[1]))
+    count = selection_count(color, 835, 905, 1590, 1830)
+    if count and count[0] == count[1]:
+        buying = True
+        # 已經選滿也要看選的對不對：可能是誤點到的
+        wrong = [card for card in cards if is_selected(color, card)]
+        if count[1] != 1 or not wrong or wrong[0] is best_card(cards):
+            deselected.clear()
+            return [confirm]
+        if deselected:
+            print("  選到的不是該選的卡，取消不掉，請手動改選")
+            return None
+        deselected.append(True)
+        return [("取消選錯的卡", (wrong[0]["x"], 430))]
+    for number, card in enumerate(cards, 1):
+        owned = "（已持有）" if card["owned"] else ""
+        print(f"  卡{number}：{card['tier']} 級{owned}，扣分 {card['penalty']}，{card['curse']}")
+    best = best_card(cards)
+    buying = True  # 選完會跳「取得飾品」，允許按確認
+    # 「选择」按鈕在「拒绝饰品」右邊
+    return [(f"選第 {cards.index(best) + 1} 張卡", (best["x"], 430)),
+            confirm]
+
+
+def theme_pack_screen(screen, color):
+    floor, packs, refreshes = theme_pack.read_screen(color)
+    if floor is None:
+        return None
+    FLOOR_FILE.write_text(str(floor))
+    print(f"  第 {floor} 層，卡包：{'、'.join(name for name, _ in packs)}，可刷新 {refreshes} 次")
+    normal = find(screen, "share/mirror/theme_pack/normal_assets.png")
+    hard = find(screen, "share/mirror/theme_pack/hard_assets.png")
+    current, wrong = ("困難", hard) if hard else ("普通", normal)
+    if not (normal or hard):
+        return None
+    if (floor in theme_pack.HARD_FLOORS) != bool(hard):
+        return [(f"切換難度（目前{current}）", wrong)]
+    picked = theme_pack.choose(floor, packs, refreshes)
+    if picked:
+        return [(f"拖動卡包 {picked[0]}", (picked[1], 500))]
+    button = find(screen, "share/mirror/theme_pack/refresh_assets.png")
+    if refreshes and button:
+        return [(f"刷新卡包（剩 {refreshes} 次）", button)]
+    if floor == 2:
+        print("  刷新用完仍沒有地獄雞：第 2 層要用左上角「主题卡包观测」花星芒指定（尚未自動化）")
+    else:
+        print("  刷新用完仍沒有要的卡包，請手動選")
+    return None
+
+
+def event_screen(screen, color):
+    global buying
+    # 選完之後的「繼續／前進」按鈕
+    for name in ("continue_assets", "proceed_assets", "commence_assets"):
+        button = find(screen, f"zh_cn/event/{name}.png")
+        if button:
+            return [("事件繼續", button)]
+    items = event.read_panel(color)
+    options = event.read_options(items)
+    checker = None if options else event.best_checker(color, items)
+    if checker:
+        # 選完罪人後「開始」按鈕亮起，由事件結果那組處理
+        return [(f"判定：選成功率「{checker[0]}」的罪人", checker[1])]
+    if not options:
+        skip = find(screen, "share/event/skip_assets.png", THRESHOLD["事件"])
+        return [("跳過劇情", skip)]
+    for number, (text, _) in enumerate(options, 1):
+        print(f"  選項{number}：{text}")
+    best = event.best_option(options)
+    if best is None:
+        print("  所有選項都是戰鬥，請手動選")
+        return None
+    buying = True  # 選項常會給飾品，允許按取得確認
+    return [(f"選第 {best[0] + 1} 個選項", best[2])]
+
+
+def event_continue(screen, color):
+    for name in ("continue_assets", "proceed_assets", "commence_assets"):
+        button = find(screen, f"zh_cn/event/{name}.png")
+        if button:
+            return [("事件繼續", button)]
+    return None
+
+
+def map_zoomed_out(screen, color):
+    print("  地圖縮到最遠了，請用滑鼠滾輪放大回預設大小再重跑")
+    return None
+
+
+# (畫面名稱, 用來認畫面的範本, 處理函式)。認到畫面才會找按鈕，避免誤按長得一樣的「確認」
+SCREENS = [
+    ("主題包", "share/mirror/theme_pack/feature_theme_pack_assets.png", theme_pack_screen),
+    # 彈窗會蓋在別的畫面上（背後標題還看得到），要先檢查
+    ("取得飾品", "share/mirror/road_in_mir/ego_gift_get_confirm_assets.png", gift_obtained),
+    ("遭遇戰獎勵卡", "zh_cn/mirror/road_in_mir/select_encounter_reward_card_assets.png", reward_card),
+    ("購買飾品", "zh_cn/mirror/shop/purchase_assets.png", purchase_popup),
+    ("節點資訊", "share/mirror/road_in_mir/enter_assets.png", node_popup),
+    ("編隊", "zh_cn/battle/chaim_to_battle_assets.png", team_screen),
+    ("編隊", "zh_cn/battle/normal_to_battle_assets.png", team_screen),
+    ("地圖", "share/mirror/mybus_default_distance.png", map_screen),
+    ("地圖（縮太遠）", "share/mirror/mybus_maximum_distance.png", map_zoomed_out),
+    ("離開商店確認", "share/mirror/shop/leave_shop_confirm_assets.png", leave_confirm),
+    ("戰鬥選招", "share/battle/win_rate_assets.png", battle_select),
+    ("樓層結算獎勵", "zh_cn/mirror/road_in_mir/refuse_gift_assets.png", floor_reward),
+    ("事件結果", "zh_cn/event/continue_assets.png", event_continue),
+    ("事件結果", "zh_cn/event/proceed_assets.png", event_continue),
+    ("事件結果", "zh_cn/event/commence_assets.png", event_continue),
+    ("事件", "share/event/skip_assets.png", event_screen),
+    ("商店", "zh_cn/mirror/shop/leave_assets.png", shop),
+]
+
+
+def grab(hwnd):
+    """回傳 (灰階, BGR) 兩張圖。"""
+    width, height, bgra = win.capture_client(hwnd)
+    if (width, height) != (win.WIDTH, win.HEIGHT):
+        win.resize_client(hwnd, win.WIDTH, win.HEIGHT)
+        time.sleep(1.0)
+        width, height, bgra = win.capture_client(hwnd)
+    if (width, height) != (win.WIDTH, win.HEIGHT):
+        sys.exit(f"視窗內容區變成 {width}x{height}，停止。")
+    color = np.frombuffer(bgra, np.uint8).reshape(height, width, 4)[..., :3].copy()
+    return cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), color
+
+
+def stop_requested():
+    return bool(win.user32.GetAsyncKeyState(STOP_KEY) & 0x8001)
+
+
+def pause(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stop_requested():
+            sys.exit("收到 F8，停止。")
+        time.sleep(0.02)
+
+
+def press(hwnd, key):
+    control.tap_key(hwnd, key)
+
+
+def click(hwnd, point, hold=0.05):
+    control.require_ready(hwnd)
+    control.move_to(hwnd, *point)
+    pause(0.08)
+    control.button_down(hwnd)
+    try:
+        # 長按途中一直把游標釘在原位，使用者動到滑鼠也不會中斷
+        end = time.monotonic() + hold
+        while time.monotonic() < end:
+            control.move_to(hwnd, *point)
+            pause(0.05)
+    finally:
+        control.button_up(hwnd)
+
+
+def park(hwnd):
+    control.move_to(hwnd, *PARK)
+
+
+def drag_down(hwnd, point, distance=450):
+    """按住卡包往下拖。"""
+    x, y = point
+    control.require_ready(hwnd)
+    control.move_to(hwnd, x, y)
+    pause(0.2)
+    control.button_down(hwnd)
+    try:
+        for step in range(1, 21):
+            control.move_to(hwnd, x, y + distance * step // 20)
+            time.sleep(0.02)
+        pause(0.2)
+    finally:
+        control.button_up(hwnd)
+    pause(2.0)  # 等進場動畫
+
+
+def snapshot(hwnd, name):
+    """存下每一步的畫面，方便事後檢查。"""
+    color = grab(hwnd)[1]
+    DEBUG_DIR.mkdir(exist_ok=True)
+    cv2.imencode(".png", color)[1].tofile(DEBUG_DIR / f"{name}.png")
+    return color
+
+
+def mark_score(gray, name):
+    x0, y0, x1, y1 = EGO_MARKS[name]
+    image = load_gray(TEMPLATE_DIR / f"{name}.png")
+    # 有兩個技能格時，START 和卡片的位置會左右移動，往兩側多找一些
+    return match(gray[y0 - 25:y1 + 45, x0 - 150:x1 + 200], image)
+
+
+def start_lit(color):
+    """右側亮起 START：已經有選招。"""
+    return mark_score(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "start_sign")[0] >= 0.8
+
+
+def overclock_card(color, threshold=0.8):
+    """技能格上超頻 EGO 卡片的位置，找不到回傳 None。"""
+    score, (x, y) = mark_score(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "overclock")
+    x0, y0 = EGO_MARKS["overclock"][:2]
+    return (x + x0 - 150, y + y0 - 25) if score >= threshold else None
+
+
+def other_skill_lit(color):
+    """超頻卡上方有亮起來的技能＝P 選到的是一般技能。
+    實測：選到一般技能 0.27，集中戰選到 EGO 0.17 以下。樣本少，之後有誤判再調。"""
+    card = overclock_card(color)
+    if not card:
+        return True
+    x, y = card
+    hsv = cv2.cvtColor(color[y - 105:y - 65, x - 45:x + 45], cv2.COLOR_BGR2HSV)
+    bright = (hsv[..., 1].astype(int) > 120) & (hsv[..., 2].astype(int) > 170)
+    return bool(bright.mean() > 0.22)
+
+
+def focused_ego_selected(screen, color):
+    """停下後重跑用：集中戰、START 亮著、沒有亮起一般技能。"""
+    return (start_lit(color) and not find(screen, "share/battle/gear_left.png")
+            and bool(overclock_card(color)) and not other_skill_lit(color))
+
+
+def ego_ready(color):
+    """START 亮起且看得到「EGO」字樣。寧可判定沒選好：OVERCLOCK 圖樣就算
+    沒被選中也一直在格子裡，不能拿來當依據。"""
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    return start_lit(color) and (mark_score(gray, "ego_label")[0] >= 0.8
+                                 or mark_score(gray, "ego_label_normal")[0] >= 0.85)
+
+
+COLUMN_WIDTH = 121  # 相鄰技能格的水平距離
+
+
+def column_count(left, right):
+    """非集中戰的技能格數（做法參考 AALC）。"""
+    return max(1, int((right[0] - 75 - (left[0] + 70)) / 109))
+
+
+DRAG_SEARCH_TOP = 750  # 拖曳中技能卡會整排下移約 140 像素，整個下半畫面都要找
+
+
+def card_while_dragging(color):
+    """拖曳中超頻卡片的位置，找不到回傳 None。"""
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    image = load_gray(TEMPLATE_DIR / "overclock.png")
+    score, (x, y) = match(gray[DRAG_SEARCH_TOP:], image)
+    print(f"  拖曳中卡片相似度 {score:.2f}")
+    # 沒有卡片的畫面實測最高 0.71，門檻要高於它
+    return (x, y + DRAG_SEARCH_TOP) if score >= 0.8 else None
+
+
+def drag_to_ego(hwnd, left, right, slot):
+    """從左齒輪拖到超頻卡片。拖的途中視角會移動，所以邊拖邊重新找卡片。"""
+
+    def move(start, end):
+        for step in range(1, 16):
+            control.move_to(hwnd, start[0] + (end[0] - start[0]) * step / 15,
+                            start[1] + (end[1] - start[1]) * step / 15)
+            time.sleep(0.012)
+        return end
+
+    control.require_ready(hwnd)
+    at = move(left, left)
+    pause(0.2)
+    control.button_down(hwnd)
+    try:
+        pause(0.2)
+        # 稍微拖開讓卡片移到定位，再看它實際在哪
+        at = move(at, (left[0] + 60, left[1] + 40))
+        for attempt in (1, 2):
+            pause(0.45)
+            card = card_while_dragging(snapshot(hwnd, f"battle_3_drag_{attempt}"))
+            if not card:
+                break  # 找不到就原地放開，寧可沒選到也不要亂選
+            print(f"  拖曳中卡片位置 {card}")
+            at = move(at, (card[0], card[1] - 25))
+        for _ in range(1, column_count(left, right) if card else 1):
+            at = move(at, (at[0] + COLUMN_WIDTH, at[1]))
+        pause(0.3)
+    finally:
+        control.button_up(hwnd)
+
+
+def is_corroded(color, box=SANITY_BOX):
+    """理智 -45：紅色底的 45。此時會自動侵蝕，直接按 P 即可。"""
+    x0, y0, x1, y1 = box
+    blue, green, red = (color[y0:y1, x0:x1][..., i].astype(int) for i in range(3))
+    red_ratio = ((red > 90) & (red > 2 * green) & (red > 2 * blue)).mean()
+    # WARNING 三角形會蓋住數字。-45 的紅底實測 0.68~0.75，其他理智值最高 0.46
+    if red_ratio > 0.6:
+        return True
+    return red_ratio > 0.15 and read_price(color, box) == 45
+
+
+def open_ego_list(hwnd, portrait, tries=3, sanity_box=None):
+    """長按頭像打開 EGO 清單，回傳空洞卡片位置。
+
+    戰鬥開頭的對白期間可能按不開，所以多試幾次。"""
+    card = find_ego_card(snapshot(hwnd, "battle_1_ego_list"), "空洞")
+    if card:
+        return card  # 清單本來就開著
+    for attempt in range(1, tries + 1):
+        click(hwnd, portrait, HOLD_SECONDS)
+        pause(1.0)
+        card = find_ego_card(snapshot(hwnd, "battle_1_ego_list"), "空洞")
+        if card:
+            return card
+        if is_corroded(snapshot(hwnd, "battle_1_ego_list"), sanity_box or SANITY_BOX):
+            return None  # 侵蝕中打不開清單
+        print(f"  清單沒打開（第 {attempt} 次），稍等再試")
+        pause(1.5)
+    sys.exit("打不開 EGO 清單或找不到「空洞」，停止。畫面在 debug 資料夾。")
+
+
+def run_normal_ego(hwnd, portrait):
+    """第 4 層頭目：正常使用空洞（不超頻）：開清單 → 點一下空洞 → P → Enter。"""
+    if is_corroded(snapshot(hwnd, "battle_0_start")):
+        print("  理智 -45，直接按 P")
+        finish_turn(hwnd)
+        return
+    card = open_ego_list(hwnd, portrait)
+    if not card:
+        print("  理智 -45，直接按 P")
+        finish_turn(hwnd)
+        return
+    print(f"  點一下空洞（不超頻） {card}")
+    click(hwnd, card)
+    pause(0.8)
+    click(hwnd, card)  # 再點一次確認
+    pause(1.5)
+    color = snapshot(hwnd, "boss_1_ego_chosen")
+    if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
+        sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
+    drag_to_enemy_slot(hwnd)
+    park(hwnd)
+    for _ in range(5):
+        pause(0.4)
+        if ego_ready(snapshot(hwnd, "boss_3_dragged")):
+            check_floor5()
+            start_turn(hwnd)
+            return
+    sys.exit("拖曳後沒確認到 EGO，請檢查後自己按 Enter。畫面在 debug 資料夾。")
+
+
+BOSS_SLOTS = 4                 # 绝望骑士第 1 回合的行動槽數
+EGO_SLOT_CARD = (908, 870)     # 技能格裡空洞卡的位置
+
+
+def enemy_slots(color):
+    """回傳 (對面最左邊行動槽的位置, 槽間距)，找不到回傳 None。
+
+    用槽上方的部位圖示定位；最左邊那個常被箭頭蓋住，所以由認得到的
+    最右邊往左推。鏡頭遠近會變，比幾種大小。"""
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)[180:700, 600:1650]
+    best = []
+    # 拖曳中行動槽會亮起來，圖示明暗不同，兩種範本都比
+    for name in ("slot_part", "slot_part_lit"):
+        icon = load_gray(TEMPLATE_DIR / f"{name}.png")
+        for scale in (0.9, 0.95, 1.0, 1.05, 1.1):
+            image = cv2.resize(icon, None, fx=scale, fy=scale)
+            ys, xs = np.nonzero(cv2.matchTemplate(gray, image, cv2.TM_CCOEFF_NORMED) >= 0.75)
+            points = []
+            for x, y in sorted(zip(xs, ys)):
+                center = (int(x) + 600 + image.shape[1] // 2, int(y) + 180 + image.shape[0] // 2)
+                if all(abs(center[0] - px) > 20 for px, _ in points):
+                    points.append(center)
+            if len(points) > len(best):
+                best, best_scale = points, scale
+    if len(best) < 2:
+        return None
+    right_x, right_y = max(best)
+    spacing = 56 * best_scale
+    first = (int(right_x - (BOSS_SLOTS - 1) * spacing), int(right_y + 65 * best_scale))
+    return first, int(spacing)
+
+
+def first_enemy_slot(color):
+    slots = enemy_slots(color)
+    return slots[0] if slots else None
+
+
+def on_enemy_slot(color):
+    """空洞不能拼點，拖到敵方行動槽上時畫面上方會顯示「单方面攻击」。"""
+    return "单方面攻击" in "".join(read(color[0:70, 700:1220]).txts or ())
+
+
+def drag_to_enemy_slot(hwnd, card=None):
+    """按住空洞卡拖到對面第一個行動槽。"""
+
+    def move(start, end):
+        for step in range(1, 16):
+            control.move_to(hwnd, start[0] + (end[0] - start[0]) * step / 15,
+                            start[1] + (end[1] - start[1]) * step / 15)
+            time.sleep(0.015)
+        return end
+
+    card = card or EGO_SLOT_CARD
+    control.require_ready(hwnd)
+    at = move(card, card)
+    found, spacing = None, None
+    pause(0.2)
+    control.button_down(hwnd)
+    try:
+        pause(0.2)
+        at = move(at, (card[0], card[1] - 200))
+        for attempt in (1, 2):
+            pause(0.5)
+            shot = snapshot(hwnd, f"boss_2_drag_{attempt}")
+            # 游標壓在行動槽上時，上方會出現「单方面攻击」，這時不要再動
+            if attempt > 1 and on_enemy_slot(shot):
+                break
+            slots = enemy_slots(shot)
+            target = None
+            if slots:
+                target, spacing = slots
+                found = target
+            if not target:
+                print("  拖曳中找不到行動槽")
+                break  # 找不到就原地放開，由後面的檢查停下
+            print(f"  拖到第一個行動槽 {target}")
+            at = move(at, target)
+        pause(0.4)
+    finally:
+        control.button_up(hwnd)
+    return found, spacing
+
+
+def drag_card_to(hwnd, card, target):
+    """把技能格的卡拖到指定位置。"""
+
+    def move(start, end):
+        for step in range(1, 16):
+            control.move_to(hwnd, start[0] + (end[0] - start[0]) * step / 15,
+                            start[1] + (end[1] - start[1]) * step / 15)
+            time.sleep(0.015)
+        return end
+
+    control.require_ready(hwnd)
+    at = move(card, card)
+    pause(0.2)
+    control.button_down(hwnd)
+    try:
+        pause(0.2)
+        at = move(at, (card[0], card[1] - 200))
+        pause(0.5)  # 等鏡頭拉近到定位
+        move(at, target)
+        pause(0.4)
+    finally:
+        snapshot(hwnd, "boss_4_slot2")  # 放開前留一張，方便檢查落點
+        control.button_up(hwnd)
+
+
+def run_boss_turn2(hwnd, portrait):
+    """第 4 層頭目第 2 回合：空洞對第 1 個行動槽，第二欄隨便一招對第 2 個。"""
+    if is_corroded(snapshot(hwnd, "battle_0_start"), TURN2_SANITY_BOX):
+        sys.exit("第 2 回合理智 -45，打法沒設定，請手動打。")
+    card = open_ego_list(hwnd, portrait, sanity_box=TURN2_SANITY_BOX)
+    if not card:
+        sys.exit("打不開 EGO 清單（理智 -45），請手動打。")
+    print(f"  點一下空洞（不超頻） {card}")
+    click(hwnd, card)
+    pause(0.8)
+    click(hwnd, card)  # 再點一次確認
+    pause(1.5)
+    color = snapshot(hwnd, "boss_1_ego_chosen")
+    if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
+        sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
+    first, spacing = drag_to_enemy_slot(hwnd, TURN2_CARDS[0])
+    park(hwnd)
+    pause(1.0)
+    if not first:
+        sys.exit("第一招沒找到行動槽，請手動拖。畫面在 debug 資料夾。")
+    # 拖第二招時箭頭和說明會蓋住圖示，直接用第一招算出的位置往右一格
+    second = (first[0] + spacing, first[1])
+    print(f"  拖到第 2 個行動槽 {second}")
+    drag_card_to(hwnd, TURN2_CARDS[1], second)
+    park(hwnd)
+    pause(1.0)
+    snapshot(hwnd, "boss_5_turn2_done")
+    # 兩個技能欄都選好 START 才會亮起
+    for _ in range(5):
+        if start_lit(snapshot(hwnd, "boss_5_turn2_done")):
+            check_floor5()
+            start_turn(hwnd)
+            return
+        pause(0.4)
+    sys.exit("兩招拉完但 START 沒亮，請手動確認。畫面在 debug 資料夾。")
+
+
+def run_battle(hwnd, portrait):
+    """1~3 層：超頻空洞、按 P（沒選到才手動選）、按 Enter。"""
+    if is_corroded(snapshot(hwnd, "battle_0_start")):
+        print("  理智 -45，直接按 P")
+        finish_turn(hwnd)
+        return
+    color = grab(hwnd)[1]
+    if overclock_card(color) and not start_lit(color):
+        print("  空洞已經超頻放進技能格，直接選它")
+    else:
+        card = open_ego_list(hwnd, portrait)
+        if not card:
+            print("  理智 -45，直接按 P")
+            finish_turn(hwnd)
+            return
+        print(f"  長按空洞超頻 {card}")
+        click(hwnd, card, HOLD_SECONDS)
+        pause(0.8)
+        snapshot(hwnd, "battle_2_overclocked")
+        print(f"  點擊空洞確定使用 {card}")
+        click(hwnd, card)
+        pause(1.5)
+        color = snapshot(hwnd, "battle_2_ego_chosen")
+        if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
+            sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
+    if start_lit(color) or not overclock_card(color):
+        sys.exit("找不到超頻的空洞卡片，或已經有選招，請手動選。")
+    press(hwnd, 0x50)  # P
+    if not wait_ego(hwnd, "battle_3_after_p"):
+        pick_ego_by_hand(hwnd)
+    start_turn(hwnd)
+
+
+def wait_ego(hwnd, name, tries=3):
+    """等到看得出選的是 EGO。"""
+    for _ in range(tries):
+        pause(0.35)
+        if ego_ready(snapshot(hwnd, name)):
+            return True
+    return False
+
+
+def pick_ego_by_hand(hwnd):
+    """按 P 沒確認到 EGO 時：非集中戰用拖的，集中戰用點的。"""
+    color = snapshot(hwnd, "battle_3_before_pick")
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    slot = overclock_card(color)
+    if not slot:
+        sys.exit("按 P 之後找不到超頻的空洞卡片，請手動選。")
+    left = find(gray, "share/battle/gear_left.png")
+    right = find(gray, "share/battle/gear_right.png") or (slot[0] + 120, slot[1] - 76)
+    if left:
+        print("  P 沒選到 EGO，從左齒輪拖過去")
+        drag_to_ego(hwnd, left, right, slot)
+        park(hwnd)
+        if not wait_ego(hwnd, "battle_3_selected", 5):
+            sys.exit("拖曳後沒確認到 EGO，不按 Enter。請檢查後自己按。畫面在 debug 資料夾。")
+        return
+    # 集中戰：超頻動畫常蓋住「EGO」字樣。不能點卡片（會拖出選目標的鎖鏈、弄掉已選的招）
+    if start_lit(color) and not other_skill_lit(color):
+        print("  集中戰：START 亮著、沒有亮起一般技能，視為 P 已選好 EGO")
+        return
+    sys.exit("按 P 之後沒選到 EGO，請手動選再按 Enter。畫面在 debug 資料夾。")
+
+
+def check_floor5():
+    if current_floor() == 5:
+        sys.exit("【預定停下】第 5 層的落點還沒驗過：請確認有沒有拉對，對的話自己按 Enter。")
+
+
+def start_turn(hwnd):
+    print("  按 Enter 開始回合")
+    press(hwnd, 0x0D)
+    pause(2.0)
+
+
+def finish_turn(hwnd):
+    """理智 -45 自動侵蝕時用：按 P 就會選到 EGO，START 亮了直接按 Enter。"""
+    press(hwnd, 0x50)  # P
+    for _ in range(6):
+        pause(0.35)
+        if start_lit(snapshot(hwnd, "battle_3_after_p")):
+            break
+    else:
+        sys.exit("按 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
+    start_turn(hwnd)
+
+
+def pack_still_there(hwnd, name, x):
+    """刷新後卡包會滑入，拖之前再認一次：同一個名稱要還在同一個位置。"""
+    pause(1.5)
+    _, packs, _ = theme_pack.read_screen(grab(hwnd)[1])
+    return any(found == name and abs(at - x) <= 40 for found, at in packs)
+
+
+def thumbnail(hwnd):
+    return cv2.resize(grab(hwnd)[0], (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+
+def settle(hwnd, before, timeout=2.0):
+    """動作之後等畫面變化並穩定下來，最多等 timeout 秒。"""
+    end = time.monotonic() + timeout
+    previous, changed = before, False
+    while time.monotonic() < end:
+        pause(0.15)
+        now = thumbnail(hwnd)
+        changed = changed or np.abs(now - before).mean() > 4
+        if changed and np.abs(now - previous).mean() < 2:
+            return
+        previous = now
+
+
+def ego_list_open(screen):
+    """EGO 清單開著：左下有「抗性信息」標籤。"""
+    x0, y0, x1, y1 = EGO_LIST_MARK
+    image = load_gray(TEMPLATE_DIR / "ego_list.png")
+    return match(screen[y0 - 25:y1 + 25, x0 - 25:x1 + 25], image)[0] >= 0.85
+
+
+def reward_warning(screen):
+    """「仍有选择奖励的机会，要不选就继续吗？」提示框，回傳「取消」的位置。
+
+    背後的獎勵卡畫面仍認得出來，必須先檢查它。永遠只按取消。"""
+    x0, y0, x1, y1 = WARNING_MARK
+    image = load_gray(TEMPLATE_DIR / "reward_warning.png")
+    if match(screen[y0 - 25:y1 + 25, x0 - 25:x1 + 25], image)[0] < 0.85:
+        return None
+    return WARNING_CANCEL
+
+
+def heal_screen(color):
+    step = heal.next_step(color)
+    return [step] if step else None
+
+
+def recognize(screen, color):
+    # 治療畫面右下的「离开」長得像商店的，要先認標題
+    if heal.is_heal_screen(screen):
+        return "治療", heal_screen(color)
+    cancel = reward_warning(screen)
+    if cancel:
+        return "放棄獎勵提示", [("按取消，回去選獎勵", cancel)]
+    if ego_list_open(screen) and current_floor() not in (4, 5):
+        return "戰鬥選招", [("EGO 清單開著，選空洞", PORTRAIT)]
+    for title, anchor, handler in SCREENS:
+        if find(screen, anchor, THRESHOLD.get(title, 0.9)):
+            actions = handler(screen, color)
+            # 別的畫面的「确认」鈕也長得像彈窗的；標題不對就繼續往下認
+            if actions is None and handler is gift_obtained:
+                continue
+            return title, actions
+    return None, None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--live", action="store_true", help="實際點擊")
+    parser.add_argument("--once", action="store_true", help="只判斷一次")
+    args = parser.parse_args()
+
+    hwnd = win.find_window()
+    win.resize_client(hwnd, win.WIDTH, win.HEIGHT)
+    time.sleep(0.5)
+    if args.live:
+        win.user32.SetForegroundWindow(hwnd)
+        # Windows 常不讓背景程式搶焦點，搶不到就等使用者自己點遊戲視窗
+        print("請讓遊戲視窗在最前面（30 秒內）。按 F8 停止。")
+        deadline = time.monotonic() + 30
+        while win.user32.GetForegroundWindow() != hwnd:
+            if time.monotonic() > deadline:
+                sys.exit("等不到遊戲視窗，停止。")
+            pause(0.2)
+        pause(1)
+
+    last, repeat, idle_since, idle_title = None, 0, None, None
+    while True:
+        title, actions = recognize(*grab(hwnd))
+        state = (title, tuple(label for label, _ in actions or ()))
+        if title != idle_title:  # 換了畫面，等待時間重新算
+            idle_title, idle_since = title, None
+        idle_since = None if actions else idle_since or time.monotonic()
+        idle = 0 if actions else time.monotonic() - idle_since
+        if (args.live and actions) or state != last:
+            print(f"畫面：{title or '無法辨識'}")
+            for label, point in actions or ():
+                print(f"  {'點擊' if args.live else '打算點'}：{label} {point}")
+        if args.live and actions:
+            repeat = repeat + 1 if state == last else 1
+            if repeat > (10 if title == "事件" else MAX_REPEAT):
+                sys.exit("畫面一直沒變，停止。")
+            if title == "戰鬥選招":
+                if actions[0][0].startswith("EGO 已選好"):
+                    press(hwnd, 0x0D)
+                    pause(3.0)
+                elif actions[0][0].startswith("頭目第 2 回合"):
+                    run_boss_turn2(hwnd, actions[0][1])
+                elif actions[0][0].startswith("頭目戰"):
+                    run_normal_ego(hwnd, actions[0][1])
+                else:
+                    run_battle(hwnd, actions[0][1])
+                last = None
+                continue
+            global map_drags, node_clicks
+            if title == "地圖":
+                node_clicks += actions[0][0] != "拉地圖"
+                if node_clicks > MAX_NODE_CLICKS:
+                    snapshot(hwnd, "stopped")
+                    sys.exit("節點點了好幾次都沒打開，停止。")
+            elif title:
+                map_drags = node_clicks = 0
+            before = thumbnail(hwnd)
+            for label, point in actions:
+                if label == "拉地圖":
+                    map_drags += 1
+                    drag_map(hwnd, point)
+                elif label.startswith("拖動"):
+                    if not pack_still_there(hwnd, label.split(" ", 1)[1], point[0]):
+                        print("  卡包位置還在變，重新判斷")
+                        break
+                    drag_down(hwnd, point)
+                else:
+                    for _ in range(SKIP_CLICKS if label == "跳過劇情" else 1):
+                        click(hwnd, point)
+                        pause(0.2)
+                if label.startswith("刷新"):
+                    global refreshes
+                    refreshes += 1
+                if label != actions[-1][0]:
+                    pause(0.35)
+            park(hwnd)
+            settle(hwnd, before)
+        # 戰鬥動畫可能很長，跟認不出畫面一樣多等
+        elif args.live and idle >= (MAX_UNKNOWN if title in (None, "戰鬥選招") else MAX_IDLE):
+            snapshot(hwnd, "stopped")
+            sys.exit(f"{title or '這個畫面'}：還沒有可執行的動作，停止。")
+        last = state
+        if args.once:
+            break
+        if not actions:
+            pause(0.3)
+
+
+if __name__ == "__main__":
+    main()
