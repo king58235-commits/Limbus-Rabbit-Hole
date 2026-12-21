@@ -22,6 +22,7 @@ import theme_pack
 import control
 import nodes
 import opening
+import team_swap
 import window_capture as win
 from floor_reward import best_card, read_cards, is_selected
 from ocr import read, find_ego_card, read_negative_sanity, read_price
@@ -1244,9 +1245,72 @@ def recognize(screen, color):
     return None, None
 
 
-def run_opening(hwnd, live, once, edit_team=False):
+SWAP_BACK = (98, 88)  # 人格清單左上角的返回箭頭
+
+
+def wait_screen(hwnd, check, seconds):
+    """等到 check(gray, color) 為真，回傳最後一張 (gray, color)；逾時回傳 None。"""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        shot = grab(hwnd)
+        if check(*shot):
+            return shot
+        pause(0.2)
+    return None
+
+
+def on_team_page(gray, color):
+    return opening.next_step(gray, color, ())[0] == "鏡牢隊伍"
+
+
+def swap_team(hwnd, limit=0):
+    """編隊頁：浮士德以外、加成不是 +5 的隊員，換成同一位罪人第一張 +5 人格。回傳換了幾位。"""
+    done, tried = 0, set()
+    while True:
+        shot = wait_screen(hwnd, on_team_page, 6)
+        if not shot:
+            snapshot(hwnd, "swap_stopped")
+            sys.exit("等不到編隊頁，停止。請檢查 debug/swap_stopped.png。")
+        todo = [s for s in team_swap.need_swap(shot[1]) if s[0] not in tried]
+        if not todo or (limit and done >= limit):
+            return done
+        slot, point = todo[0]
+        tried.add(slot)
+        print(f"換人：第 {slot + 1} 格不是 +5，開啟人格清單")
+        click(hwnd, point)
+        pause(0.3)
+        park(hwnd)
+        shot = wait_screen(hwnd, lambda g, c: team_swap.on_swap_screen(g) and team_swap.has_bonus(c, 0), 5)
+        if not shot:
+            snapshot(hwnd, "swap_stopped")
+            sys.exit("沒進到人格清單，停止。請檢查 debug/swap_stopped.png。")
+        pause(0.6)  # 卡片進場動畫
+        color = grab(hwnd)[1]
+        found = team_swap.first_five(color)
+        if not found:
+            snapshot(hwnd, f"swap_no_five_{slot + 1}")
+            print(f"  第 {slot + 1} 格這位罪人沒有 +5 人格，保持原樣")
+        else:
+            index, spot = found
+            print(f"  選第 {index + 1} 張人格（+5）")
+            click(hwnd, spot)
+            pause(0.4)
+            park(hwnd)
+            pause(0.4)
+            color = grab(hwnd)[1]
+            if not team_swap.is_selected(color, index):
+                snapshot(hwnd, f"swap_unselected_{slot + 1}")
+                sys.exit("點了人格但沒看到已選中標記，停止。請檢查 debug/swap_unselected_*.png。")
+            done += 1
+        click(hwnd, SWAP_BACK)
+        pause(0.3)
+        park(hwnd)
+
+
+def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
     """開局獨立執行，避免回到大廳後重複開局。"""
     completed = set()
+    swapped = False
     deadline = time.monotonic() + MAX_IDLE
     while True:
         gray, color = grab(hwnd)
@@ -1254,6 +1318,18 @@ def run_opening(hwnd, live, once, edit_team=False):
         if edit_team and title == "鏡牢隊伍":
             print("已到編隊畫面，換好隊員後用 --opening --live 繼續。")
             return
+        if swap and title == "鏡牢隊伍" and not swapped:
+            if once or not live:
+                print("要換人的格：", [i + 1 for i, _ in team_swap.need_swap(color)])
+                return
+            count = swap_team(hwnd, swap_limit)
+            swapped = True
+            print(f"換人完成：換了 {count} 位。")
+            if swap_limit:
+                print("已達 --swap-limit，停在編隊頁，請核對後不帶此參數再執行。")
+                return
+            deadline = time.monotonic() + MAX_IDLE
+            continue
         if title == "第 1 層 NORMAL":
             if live and not once:
                 FLOOR_FILE.write_text("1")
@@ -1291,9 +1367,15 @@ def main():
     parser.add_argument("--once", action="store_true", help="只判斷一次")
     parser.add_argument("--opening", action="store_true", help="只開局到主題包，搭配 --live 才會操作")
     parser.add_argument("--edit-team", action="store_true", help="搭配 --opening，在編隊確認前停止")
+    parser.add_argument("--swap-team", action="store_true", help="搭配 --opening，把加成不是 +5 的隊員換成 +5 人格（浮士德不動）")
+    parser.add_argument("--swap-limit", type=int, default=0, help="搭配 --swap-team，最多換幾位後就停在編隊頁（第一次建議 1）")
     args = parser.parse_args()
     if args.edit_team and not args.opening:
         parser.error("--edit-team 需搭配 --opening")
+    if (args.swap_team or args.swap_limit) and not args.opening:
+        parser.error("--swap-team 需搭配 --opening")
+    if args.swap_limit and not args.swap_team:
+        parser.error("--swap-limit 需搭配 --swap-team")
 
     hwnd = win.find_window()
     win.resize_client(hwnd, win.WIDTH, win.HEIGHT)
@@ -1310,7 +1392,7 @@ def main():
         pause(1)
 
     if args.opening:
-        return run_opening(hwnd, args.live, args.once, args.edit_team)
+        return run_opening(hwnd, args.live, args.once, args.edit_team, args.swap_team, args.swap_limit)
     last, repeat, idle_since, idle_title = None, 0, None, None
     while True:
         title, actions = recognize(*grab(hwnd))
