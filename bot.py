@@ -3,6 +3,7 @@
   python bot.py --once    判斷一次目前畫面
   python bot.py           持續觀察（不點擊）
   python bot.py --live    實際操作，按 F8 停止
+  python bot.py --opening 只判斷開局步驟，搭配 --live 才會操作
 """
 import argparse
 import ctypes
@@ -20,9 +21,10 @@ import heal
 import theme_pack
 import control
 import nodes
+import opening
 import window_capture as win
 from floor_reward import best_card, read_cards, is_selected
-from ocr import read, find_ego_card, read_price
+from ocr import read, find_ego_card, read_negative_sanity, read_price
 from vision import find, find_all, load_gray, match, template
 
 STOP_KEY = 0x77  # F8（F12 是 Steam 截圖鍵，避開）
@@ -236,7 +238,7 @@ REFRESH_LIMIT = 6       # 保險：價格讀錯時，一間店最多刷幾次
 REFRESH_PRICE_BOX = (1455, 222, 1545, 252)
 
 HEAL_FLOORS = (4, 5)
-STAY_FLOORS = (4, 5)     # 這幾層不自動離開：第 4 層合成強化；第 5 層治療後停下
+STAY_FLOORS = (4,)        # 這層不自動離開：要合成強化（還沒接上）
 refreshes = 0    # 目前這間店刷了幾次
 leaving = False  # 按過「離開」，下一個確認框才可以按
 
@@ -253,12 +255,13 @@ def current_floor():
 
 
 def unsold_tier3(screen, color):
-    """回傳第一件還沒買過的 3 級飾品位置。買過的徽章還在，但上方多了「已购买」。"""
+    """回傳第一件買得了的 3 級飾品位置。買過或錢不夠的徽章還在，
+    但上方多了「已购买」或「经费不足」。"""
     badges = find_all(screen, "share/mirror/shop/level_III_to_buy.png", 0.82)
     if not badges:
         return None
     result = read(color)
-    sold = [box.mean(axis=0) for box, text in zip(result.boxes, result.txts) if "已购" in text]
+    sold = [box.mean(axis=0) for box, text in zip(result.boxes, result.txts) if "已购" in text or "不足" in text]
     for x, y in badges:
         if not any(-40 < sx - x < 100 and -70 < sy - y < 20 for sx, sy in sold):
             return x, y
@@ -287,7 +290,7 @@ def shop(screen, color):
             return None
         return [(f"刷新（第 {refreshes + 1} 次）", button)]
     if current_floor() in STAY_FLOORS:
-        sys.exit(f"【預定停下，不是當掉】第 {current_floor()} 層商店：請合成或回理智，"
+        sys.exit(f"【預定停下，不是當掉】第 {current_floor()} 層商店：請合成強化，"
                  "自己按「離開」後再重跑。")
     leaving = True
     return [("離開商店", find(screen, "zh_cn/mirror/shop/leave_assets.png"))]
@@ -338,10 +341,6 @@ PORTRAIT = (908, 995)       # 單人出戰時浮士德頭像的位置
 SANITY_BOX = (915, 1022, 957, 1054)  # 頭像右下的理智值
 DEBUG_DIR = Path(__file__).with_name("debug")
 TURN_BOX = (75, 88, 145, 132)   # 左上角回合數
-# 第 2 回合有兩個技能欄，版面左右展開
-TURN2_PORTRAIT = (850, 995)
-TURN2_SANITY_BOX = (857, 1022, 899, 1054)
-TURN2_CARDS = [(852, 868), (965, 868)]  # 兩欄下排的技能卡
 WARNING_MARK = (742, 455, 1165, 522)  # 放棄獎勵提示框的文字
 WARNING_CANCEL = (803, 700)
 EGO_LIST_MARK = (440, 832, 562, 862)  # EGO 清單左下的「抗性信息」
@@ -383,8 +382,11 @@ def battle_select(screen, color):
         if ego_ready(color):
             return [("EGO 已選好，按 Enter", PORTRAIT)]
         turn = read_price(color, TURN_BOX)
+        portrait = find_mark(screen, "faust_portrait", (500, 900, 1400, 1070), 0.75)
+        if not portrait:
+            return None
         if turn == 2:
-            return [("頭目第 2 回合", TURN2_PORTRAIT)]
+            return [("頭目第 2 回合", portrait)]
         if turn != 1:
             print(f"  頭目第 {turn} 回合的打法還沒設定，請手動打")
             return None
@@ -452,11 +454,95 @@ def theme_pack_screen(screen, color):
     button = find(screen, "share/mirror/theme_pack/refresh_assets.png")
     if refreshes and button:
         return [(f"刷新卡包（剩 {refreshes} 次）", button)]
-    if floor == 2:
-        print("  刷新用完仍沒有地獄雞：第 2 層要用左上角「主题卡包观测」花星芒指定（尚未自動化）")
-    else:
-        print("  刷新用完仍沒有要的卡包，請手動選")
+    if floor >= 2:
+        # 使用者指定：第 2 層以後刷新用完仍沒有目標包，就用主题卡包观测花星芒指定
+        arrow = observing(screen)
+        if arrow:
+            return [("點卡包右上角的箭頭，打開观测清單", arrow)]
+        return [("打開主题卡包观测", OBSERVE_BUTTON)]
+    print("  刷新用完仍沒有要的卡包，請手動選")
     return None
+
+
+OBSERVE_BUTTON = (282, 69)
+
+
+def observing(screen):
+    """观测打開後，卡包右上角的放大鏡會變成圓形箭頭。"""
+    return find_mark(screen, "observe_arrow", (200, 280, 1750, 380))
+
+
+def find_mark(screen, name, box, threshold=0.85):
+    """在指定範圍找自己裁的範本，回傳畫面座標。"""
+    x0, y0, x1, y1 = box
+    score, (x, y) = match(screen[y0:y1, x0:x1], load_gray(TEMPLATE_DIR / f"{name}.png"))
+    return (x + x0, y + y0) if score >= threshold else None
+
+
+OBSERVE_CONFIRM = (1184, 871)
+
+
+def confirm_lit(color):
+    """清單下方的「确认」變亮＝有選到卡。實測亮度超過 130 的像素比例：沒選 0.057、選到 0.176。"""
+    button = color[850:895, 1125:1245]
+    return float((button.min(axis=2) > 130).mean()) > 0.11
+
+
+def confirm_observe(hwnd):
+    """按「确认」花星芒（使用者同意自動按），清單要關掉才算成功。"""
+    if not confirm_lit(snapshot(hwnd, "observe_picked")):
+        sys.exit("點了卡包但「确认」沒亮，請手動選。畫面在 debug 資料夾。")
+    for attempt in (1, 2, 3):
+        print("  按「确认」" if attempt == 1 else "  清單還開著，再按一次「确认」")
+        click(hwnd, OBSERVE_CONFIRM, hold=0.12)
+        pause(0.3)  # 游標太快移開，遊戲會不認這一下
+        park(hwnd)
+        for _ in range(6):
+            pause(0.5)
+            color = snapshot(hwnd, "observe_done")
+            gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+            if not find_mark(gray, "observe_list", (540, 140, 860, 250)):
+                pause(1.0)
+                return
+        # 清單還開著代表沒扣星芒，按鈕仍亮著才可以再按
+        if not confirm_lit(color):
+            break
+    sys.exit("按了「确认」清單沒關掉，請手動處理。畫面在 debug 資料夾。")
+
+
+def run_observe(hwnd):
+    """观测清單：捲到目標卡包，點它並按「确认」。"""
+    floor, area = current_floor(), (1310, 600)
+
+    def scroll(notches):
+        control.require_ready(hwnd)
+        control.move_to(hwnd, *area)
+        pause(0.1)
+        control.wheel(hwnd, notches)
+
+    # 先一次捲兩格快速找；跳過頭漏掉的話，再一格一格掃第二遍
+    for speed in (2, 1):
+        scroll(30)  # 回最上面
+        pause(0.4)
+        previous, same = None, 0
+        for _ in range(60):
+            color = snapshot(hwnd, "observe_scan")
+            found = theme_pack.find_in_list(floor, color)
+            if found:
+                print(f"  清單找到「{found[0]}」，點選 {found[1]}")
+                click(hwnd, found[1])
+                pause(1.0)
+                confirm_observe(hwnd)
+                return
+            x0, y0, x1, y1 = theme_pack.LIST_AREA
+            view = cv2.cvtColor(color[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            same = same + 1 if previous is not None and cv2.absdiff(view, previous).mean() < 1 else 0
+            if same >= 2:
+                break  # 捲不動了
+            previous = view
+            scroll(-speed)
+            pause(0.25)
+    sys.exit("观测清單捲到底也沒找到目標卡包，請手動選。畫面在 debug/observe_scan.png。")
 
 
 def event_screen(screen, color):
@@ -693,14 +779,17 @@ def drag_to_ego(hwnd, left, right, slot):
 
 
 def is_corroded(color, box=SANITY_BOX):
-    """理智 -45：紅色底的 45。此時會自動侵蝕，直接按 P 即可。"""
+    """紅底只用來篩選疑似負理智。只有讀到完整的 -45 才能跳過選 EGO。"""
     x0, y0, x1, y1 = box
-    blue, green, red = (color[y0:y1, x0:x1][..., i].astype(int) for i in range(3))
+    crop = color[y0:y1, x0:x1]
+    blue, green, red = (crop[..., i].astype(int) for i in range(3))
     red_ratio = ((red > 90) & (red > 2 * green) & (red > 2 * blue)).mean()
-    # WARNING 三角形會蓋住數字。-45 的紅底實測 0.68~0.75，其他理智值最高 0.46
-    if red_ratio > 0.6:
-        return True
-    return red_ratio > 0.15 and read_price(color, box) == 45
+    if red_ratio <= 0.15:
+        return False
+    sanity = read_negative_sanity(crop)
+    if sanity is None:
+        sys.exit("紅底理智數字辨識不清，無法確認是否侵蝕，停止選招。")
+    return sanity == -45
 
 
 def open_ego_list(hwnd, portrait, tries=3, sanity_box=None):
@@ -742,12 +831,11 @@ def run_normal_ego(hwnd, portrait):
     color = snapshot(hwnd, "boss_1_ego_chosen")
     if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
         sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
-    drag_to_enemy_slot(hwnd)
+    drag_to_enemy_slot(hwnd, (portrait[0], portrait[1] - 125))  # 技能卡在頭像正上方
     park(hwnd)
     for _ in range(5):
         pause(0.4)
         if ego_ready(snapshot(hwnd, "boss_3_dragged")):
-            check_floor5()
             start_turn(hwnd)
             return
     sys.exit("拖曳後沒確認到 EGO，請檢查後自己按 Enter。畫面在 debug 資料夾。")
@@ -757,17 +845,79 @@ BOSS_SLOTS = 4                 # 绝望骑士第 1 回合的行動槽數
 EGO_SLOT_CARD = (908, 870)     # 技能格裡空洞卡的位置
 
 
+# 鏡頭遠近因王而異：第 4 層約 1.0（槽距 56），第 5 層「玫瑰告示牌」約 1.55（槽距 86）
+SLOT_SCALES = (0.9, 0.95, 1.0, 1.05, 1.1, 1.4, 1.45, 1.5, 1.55, 1.6)
+
+
+def slot_badges(color):
+    """每個行動槽上方有一個方框，下面是黃色速度數字；不管裡面是什麼圖示都一樣。
+    回傳 [(x, y)]。第 4 層方框太小認不齊，只用在第 5 層。"""
+    hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV).astype(int)
+    yellow = (hsv[..., 0] >= 18) & (hsv[..., 0] <= 35) & (hsv[..., 1] > 110) & (hsv[..., 2] > 200)
+    edges = cv2.Canny(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), 60, 160)
+    found = []
+    for contour in cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (20 <= w <= 40 and 20 <= h <= 40 and 0.8 <= w / h <= 1.25
+                and 150 < y < 650 and 560 < x < 1700):
+            continue
+        if cv2.contourArea(cv2.convexHull(contour)) < 0.7 * w * h:
+            continue
+        under = yellow[y + h + 3:y + h + int(1.5 * h) + 6, x:x + w]
+        if under.size == 0 or not 0.06 < under.mean() < 0.6:
+            continue
+        center = (x + w // 2, y + h // 2)
+        if all(abs(center[0] - a) > 20 or abs(center[1] - b) > 20 for a, b in found):
+            found.append(center)
+    return sorted(found)
+
+
+seen_slots = {"count": 0}  # 拖曳前數到的王的槽數；拖曳中左邊常被擋住
+
+
+def boss_row_slots(color):
+    """第 5 層：王是方框最多的那一排（小怪只有一兩格）。回傳 (第 1 格位置, 槽距)。"""
+    badges = slot_badges(color)
+    rows = [[(x, y) for x, y in badges if abs(y - row_y) <= 15] for _, row_y in badges]
+    row = sorted(max(rows, key=lambda r: (len(r), max(r)), default=[]))
+    gaps = [b[0] - a[0] for a, b in zip(row, row[1:]) if b[0] - a[0] > 40]
+    if not gaps:
+        return None
+    spacing = min(gaps)
+    # 方框偶爾漏掉一格：往左右一格找黃色速度數字（實測有槽 0.1 以上、沒槽 0）
+    hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV).astype(int)
+    yellow = (hsv[..., 0] >= 18) & (hsv[..., 0] <= 35) & (hsv[..., 1] > 110) & (hsv[..., 2] > 200)
+
+    def has_digit(x, y):
+        area = yellow[int(y + 0.24 * spacing):int(y + 0.64 * spacing),
+                      max(int(x - 0.16 * spacing), 0):int(x + 0.16 * spacing)]
+        return area.size > 0 and area.mean() > 0.05
+
+    for side in (-1, 1):
+        for _ in range(3):
+            x, y = row[0] if side < 0 else row[-1]
+            if not has_digit(x + side * spacing, y):
+                break
+            row = sorted(row + [(x + side * spacing, y)])
+    count = max(seen_slots["count"], round((row[-1][0] - row[0][0]) / spacing) + 1)
+    seen_slots["count"] = count
+    right_x, row_y = row[-1]
+    return (int(right_x - (count - 1) * spacing), int(row_y + 1.12 * spacing)), int(spacing)
+
+
 def enemy_slots(color):
     """回傳 (對面最左邊行動槽的位置, 槽間距)，找不到回傳 None。
 
     用槽上方的部位圖示定位；最左邊那個常被箭頭蓋住，所以由認得到的
     最右邊往左推。鏡頭遠近會變，比幾種大小。"""
+    if current_floor() == 5:
+        return boss_row_slots(color)
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)[180:700, 600:1650]
     best = []
     # 拖曳中行動槽會亮起來，圖示明暗不同，兩種範本都比
     for name in ("slot_part", "slot_part_lit"):
         icon = load_gray(TEMPLATE_DIR / f"{name}.png")
-        for scale in (0.9, 0.95, 1.0, 1.05, 1.1):
+        for scale in SLOT_SCALES:
             image = cv2.resize(icon, None, fx=scale, fy=scale)
             ys, xs = np.nonzero(cv2.matchTemplate(gray, image, cv2.TM_CCOEFF_NORMED) >= 0.75)
             points = []
@@ -781,7 +931,8 @@ def enemy_slots(color):
         return None
     right_x, right_y = max(best)
     spacing = 56 * best_scale
-    first = (int(right_x - (BOSS_SLOTS - 1) * spacing), int(right_y + 65 * best_scale))
+    left_x = right_x - (BOSS_SLOTS - 1) * spacing
+    first = (int(left_x), int(right_y + 65 * best_scale))
     return first, int(spacing)
 
 
@@ -791,8 +942,15 @@ def first_enemy_slot(color):
 
 
 def on_enemy_slot(color):
-    """空洞不能拼點，拖到敵方行動槽上時畫面上方會顯示「单方面攻击」。"""
-    return "单方面攻击" in "".join(read(color[0:70, 700:1220]).txts or ())
+    """游標壓在敵方行動槽上時，畫面上方中間會出現對決判定：
+    「单方面攻击」，或可以拼點時的「绝对优势／优势／均势／劣势」。"""
+    text = "".join(read(color[0:70, 700:1220]).txts or ())
+    return any(word in text for word in ("单方面", "优势", "均势", "劣势"))
+
+
+def same_slot(new, old, spacing):
+    """重新定位只修鏡頭的小幅移動。差到半格以上代表是圖示被擋住算錯了，不採用。"""
+    return old is None or abs(new[0] - old[0]) <= spacing * 0.6
 
 
 def drag_to_enemy_slot(hwnd, card=None):
@@ -807,6 +965,10 @@ def drag_to_enemy_slot(hwnd, card=None):
 
     card = card or EGO_SLOT_CARD
     control.require_ready(hwnd)
+    if current_floor() == 5:
+        seen_slots["count"] = 0
+        boss_row_slots(snapshot(hwnd, "boss_1_slots"))
+        print(f"  王有 {seen_slots['count']} 個行動槽")
     at = move(card, card)
     found, spacing = None, None
     pause(0.2)
@@ -822,9 +984,11 @@ def drag_to_enemy_slot(hwnd, card=None):
                 break
             slots = enemy_slots(shot)
             target = None
-            if slots:
+            if slots and same_slot(slots[0], found, slots[1]):
                 target, spacing = slots
                 found = target
+            if not target and found:
+                break  # 已經對準過就不要再動
             if not target:
                 print("  拖曳中找不到行動槽")
                 break  # 找不到就原地放開，由後面的檢查停下
@@ -854,6 +1018,13 @@ def drag_card_to(hwnd, card, target):
         pause(0.2)
         at = move(at, (card[0], card[1] - 200))
         pause(0.5)  # 等鏡頭拉近到定位
+        if current_floor() == 5:
+            slots = boss_row_slots(snapshot(hwnd, "boss_4_before"))
+            if slots:
+                (x, y), spacing = slots
+                if same_slot((x + spacing, y), target, spacing):
+                    target = (x + spacing, y)
+                print(f"  拖曳中第 2 格在 {target}")
         move(at, target)
         pause(0.4)
     finally:
@@ -862,10 +1033,14 @@ def drag_card_to(hwnd, card, target):
 
 
 def run_boss_turn2(hwnd, portrait):
-    """第 4 層頭目第 2 回合：空洞對第 1 個行動槽，第二欄隨便一招對第 2 個。"""
-    if is_corroded(snapshot(hwnd, "battle_0_start"), TURN2_SANITY_BOX):
+    """第 2 回合：空洞對第 1 個行動槽，第二欄隨便一招對第 2 個。
+    兩個技能欄和理智框的位置都從頭像推算。"""
+    px, py = portrait
+    sanity_box = (px + 7, py + 27, px + 49, py + 59)
+    cards = [(px + 2, py - 127), (px + 115, py - 127)]
+    if is_corroded(snapshot(hwnd, "battle_0_start"), sanity_box):
         sys.exit("第 2 回合理智 -45，打法沒設定，請手動打。")
-    card = open_ego_list(hwnd, portrait, sanity_box=TURN2_SANITY_BOX)
+    card = open_ego_list(hwnd, portrait, sanity_box=sanity_box)
     if not card:
         sys.exit("打不開 EGO 清單（理智 -45），請手動打。")
     print(f"  點一下空洞（不超頻） {card}")
@@ -876,7 +1051,7 @@ def run_boss_turn2(hwnd, portrait):
     color = snapshot(hwnd, "boss_1_ego_chosen")
     if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
         sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
-    first, spacing = drag_to_enemy_slot(hwnd, TURN2_CARDS[0])
+    first, spacing = drag_to_enemy_slot(hwnd, cards[0])
     park(hwnd)
     pause(1.0)
     if not first:
@@ -884,14 +1059,13 @@ def run_boss_turn2(hwnd, portrait):
     # 拖第二招時箭頭和說明會蓋住圖示，直接用第一招算出的位置往右一格
     second = (first[0] + spacing, first[1])
     print(f"  拖到第 2 個行動槽 {second}")
-    drag_card_to(hwnd, TURN2_CARDS[1], second)
+    drag_card_to(hwnd, cards[1], second)
     park(hwnd)
     pause(1.0)
     snapshot(hwnd, "boss_5_turn2_done")
     # 兩個技能欄都選好 START 才會亮起
     for _ in range(5):
         if start_lit(snapshot(hwnd, "boss_5_turn2_done")):
-            check_floor5()
             start_turn(hwnd)
             return
         pause(0.4)
@@ -963,11 +1137,6 @@ def pick_ego_by_hand(hwnd):
     sys.exit("按 P 之後沒選到 EGO，請手動選再按 Enter。畫面在 debug 資料夾。")
 
 
-def check_floor5():
-    if current_floor() == 5:
-        sys.exit("【預定停下】第 5 層的落點還沒驗過：請確認有沒有拉對，對的話自己按 Enter。")
-
-
 def start_turn(hwnd):
     print("  按 Enter 開始回合")
     press(hwnd, 0x0D)
@@ -1033,6 +1202,24 @@ def heal_screen(color):
     return [step] if step else None
 
 
+OBSERVE_REPLACE_CONFIRM = (1145, 740)
+
+
+def observe_replace(screen, color):
+    """观测的第二個確認框「××将被××替换」。長得像離開商店的確認框，要先認。
+    只有換進來的是本層目標卡包才按。"""
+    if not find(screen, "share/mirror/shop/leave_shop_confirm_assets.png"):
+        return None
+    text = "".join(read(color[360:460, 600:1320]).txts or ()).replace(" ", "")
+    if "替换" not in text or "被" not in text:
+        return None
+    incoming = text.split("被", 1)[1]
+    if any(keyword in incoming for keyword in theme_pack.WANTED.get(current_floor(), [])):
+        return [("确认替換卡包（花星芒）", OBSERVE_REPLACE_CONFIRM)]
+    print(f"  替換確認框裡不是目標卡包：{text}，請手動處理")
+    return []
+
+
 def recognize(screen, color):
     # 治療畫面右下的「离开」長得像商店的，要先認標題
     if heal.is_heal_screen(screen):
@@ -1040,6 +1227,11 @@ def recognize(screen, color):
     cancel = reward_warning(screen)
     if cancel:
         return "放棄獎勵提示", [("按取消，回去選獎勵", cancel)]
+    replace = observe_replace(screen, color)
+    if replace is not None:
+        return "觀測替換確認", replace
+    if find_mark(screen, "observe_list", (540, 140, 860, 250)):
+        return "觀測清單", [("往下捲找目標卡包", (1310, 600))]
     if ego_list_open(screen) and current_floor() not in (4, 5):
         return "戰鬥選招", [("EGO 清單開著，選空洞", PORTRAIT)]
     for title, anchor, handler in SCREENS:
@@ -1052,12 +1244,56 @@ def recognize(screen, color):
     return None, None
 
 
+def run_opening(hwnd, live, once, edit_team=False):
+    """開局獨立執行，避免回到大廳後重複開局。"""
+    completed = set()
+    deadline = time.monotonic() + MAX_IDLE
+    while True:
+        gray, color = grab(hwnd)
+        title, actions = opening.next_step(gray, color, completed)
+        if edit_team and title == "鏡牢隊伍":
+            print("已到編隊畫面，換好隊員後用 --opening --live 繼續。")
+            return
+        if title == "第 1 層 NORMAL":
+            if live and not once:
+                FLOOR_FILE.write_text("1")
+            print("已到第 1 層 NORMAL 主題包，開局模式結束。")
+            return
+        if once or not live:
+            print("開局畫面", title, actions)
+            return
+        if actions and actions[0][0] not in completed:
+            label, point = actions[0]
+            # 過場動畫可能短暫顯示上一頁，點擊前再辨識一次。
+            pause(0.25)
+            if opening.next_step(*grab(hwnd), completed) != (title, actions):
+                if time.monotonic() >= deadline:
+                    sys.exit("開局畫面不穩定，停止。")
+                continue
+            print(title, label, point)
+            click(hwnd, point)
+            pause(0.25)
+            park(hwnd)
+            completed.add(label)
+            pause(1)
+            deadline = time.monotonic() + MAX_IDLE
+        elif time.monotonic() >= deadline:
+            snapshot(hwnd, "opening_stopped")
+            sys.exit("開局未辨識到下一步，已停止。請檢查 debug/opening_stopped.png。")
+        else:
+            pause(0.3)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", action="store_true", help="實際點擊")
     parser.add_argument("--once", action="store_true", help="只判斷一次")
+    parser.add_argument("--opening", action="store_true", help="只開局到主題包，搭配 --live 才會操作")
+    parser.add_argument("--edit-team", action="store_true", help="搭配 --opening，在編隊確認前停止")
     args = parser.parse_args()
+    if args.edit_team and not args.opening:
+        parser.error("--edit-team 需搭配 --opening")
 
     hwnd = win.find_window()
     win.resize_client(hwnd, win.WIDTH, win.HEIGHT)
@@ -1073,6 +1309,8 @@ def main():
             pause(0.2)
         pause(1)
 
+    if args.opening:
+        return run_opening(hwnd, args.live, args.once, args.edit_team)
     last, repeat, idle_since, idle_title = None, 0, None, None
     while True:
         title, actions = recognize(*grab(hwnd))
@@ -1089,6 +1327,10 @@ def main():
             repeat = repeat + 1 if state == last else 1
             if repeat > (10 if title == "事件" else MAX_REPEAT):
                 sys.exit("畫面一直沒變，停止。")
+            if title == "觀測清單":
+                run_observe(hwnd)
+                last = None
+                continue
             if title == "戰鬥選招":
                 if actions[0][0].startswith("EGO 已選好"):
                     press(hwnd, 0x0D)

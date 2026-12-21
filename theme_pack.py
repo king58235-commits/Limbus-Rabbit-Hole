@@ -34,6 +34,25 @@ def read_screen(color):
     return floor, packs, refreshes
 
 
+LIST_AREA = (860, 240, 1790, 800)  # 观测清單右半邊的卡包區
+
+
+def find_in_list(floor, color):
+    """观测清單目前看得到的目標卡包，回傳 (包名, 卡片位置)；沒有回傳 None。"""
+    x0, y0, x1, y1 = LIST_AREA
+    result = read(color[y0:y1, x0:x1])
+    items = [(box.mean(axis=0) + (x0, y0), text.replace(" ", ""))
+             for box, text in zip(result.boxes, result.txts or ())] if result.txts else []
+    for keyword in WANTED.get(floor, []):
+        for (x, y), text in items:
+            # 名字在卡片下緣；标着「无法选择」的不能點
+            blocked = any("无法" in other and abs(cx - x) < 80 and 0 < y - cy < 260
+                          for (cx, cy), other in items)
+            if keyword in text and not blocked:
+                return text, (int(x), max(int(y) - 90, y0 + 40))
+    return None
+
+
 def choose(floor, packs, refreshes):
     """回傳要選的 (包名, x)；None 代表應該刷新，或沒有可選的包。"""
     wanted = WANTED.get(floor, [])

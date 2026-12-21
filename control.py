@@ -31,6 +31,12 @@ def button_up(hwnd):
     user32.mouse_event(0x0004, 0, 0, 0, 0)
 
 
+def wheel(hwnd, notches):
+    """滾輪，負數往下。游標要先移到要捲的區域上。"""
+    require_ready(hwnd)
+    user32.mouse_event(0x0800, 0, 0, ctypes.c_ulong(notches * 120 & 0xFFFFFFFF), 0)
+
+
 def tap_key(hwnd, key):
     require_ready(hwnd)
     scan = user32.MapVirtualKeyW(key, 0)
