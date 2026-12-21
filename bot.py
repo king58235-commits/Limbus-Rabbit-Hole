@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 import event
+import fuse
 import heal
 import theme_pack
 import control
@@ -1307,6 +1308,105 @@ def swap_team(hwnd, limit=0):
         park(hwnd)
 
 
+def fuse_kind(hwnd, want, seconds=6):
+    """等到合成相關畫面變成 want（字串或集合），回傳 (gray, color)。"""
+    wants = {want} if isinstance(want, str) else set(want)
+    shot = wait_screen(hwnd, lambda g, c: fuse.kind(g, c) in wants, seconds)
+    if not shot:
+        snapshot(hwnd, "synth_stopped")
+        sys.exit(f"等不到合成畫面 {sorted(wants)}，停止。請檢查 debug/synth_stopped.png。")
+    return shot
+
+
+def fuse_press(hwnd, box, label, threshold=0.85):
+    gray = grab(hwnd)[0]
+    x0, y0, x1, y1 = box
+    pos = find(gray[y0:y1, x0:x1], fuse.CONFIRM, threshold)
+    if not pos:
+        snapshot(hwnd, "synth_stopped")
+        sys.exit(f"找不到「{label}」按鈕，停止。請檢查 debug/synth_stopped.png。")
+    click(hwnd, (x0 + pos[0], y0 + pos[1]))
+    pause(0.3)
+    park(hwnd)
+
+
+def choose_keyword(hwnd, keyword):
+    gray = grab(hwnd)[0]
+    slot = find(gray, "share/mirror/shop/fuse_to_select_keyword_assets.png", 0.9)
+    if not slot:
+        snapshot(hwnd, "synth_stopped")
+        sys.exit("找不到中間的關鍵詞格，停止。請檢查 debug/synth_stopped.png。")
+    click(hwnd, slot)
+    pause(0.3)
+    park(hwnd)
+    gray = fuse_kind(hwnd, "keyword")[0]
+    icon = fuse.keyword_point(gray, keyword)
+    if not icon:
+        snapshot(hwnd, "synth_stopped")
+        sys.exit(f"關鍵詞視窗裡找不到「{keyword}」，停止。請檢查 debug/synth_stopped.png。")
+    print(f"  選關鍵詞：{keyword}")
+    click(hwnd, icon)
+    pause(0.3)
+    park(hwnd)
+    pause(0.3)
+    fuse_press(hwnd, (950, 800, 1420, 900), "關鍵詞确认")
+    fuse_kind(hwnd, "main")
+    pause(0.5)
+
+
+def run_synth(hwnd, limit=1):
+    """商店合成。每次只合一件，合完最多 limit 次就停。"""
+    gray, color = fuse_kind(hwnd, ("shop", "main"))
+    if fuse.kind(gray, color) == "shop":
+        button = find(gray, "share/mirror/shop/fuse_gift_assets.png", 0.88)
+        print("打開合成畫面")
+        click(hwnd, button)
+        pause(0.3)
+        park(hwnd)
+        fuse_kind(hwnd, "main")
+        pause(0.6)
+    for number in range(1, limit + 1):
+        choose_keyword(hwnd, fuse.ANY_KEYWORD)  # 先選一個，清單才會亮起來
+        color = grab(hwnd)[1]
+        action, message, chosen, keyword = fuse.decide(color)
+        print(f"第 {number} 次：{message}")
+        if action in ("done", "stop"):
+            snapshot(hwnd, "synth_plan")
+            return
+        if keyword != fuse.ANY_KEYWORD:
+            choose_keyword(hwnd, keyword)
+            action, message, chosen, keyword = fuse.decide(grab(hwnd)[1])
+            if action not in fuse.EXPECT:
+                sys.exit("換關鍵詞後重新判斷結果不同，停止。")
+        for center in chosen:
+            click(hwnd, center)
+            pause(0.35)
+        park(hwnd)
+        pause(0.5)
+        color = grab(hwnd)[1]
+        tier = fuse.predicted_tier(color)
+        if tier != fuse.EXPECT[action]:
+            snapshot(hwnd, "synth_stopped")
+            sys.exit(f"預期結果讀到 {tier}，應該是 {fuse.EXPECT[action]}，停止。請檢查 debug/synth_stopped.png。")
+        print(f"  預期結果 {tier}，按合成")
+        fuse_press(hwnd, (950, 830, 1420, 920), "合成")
+        fuse_kind(hwnd, "confirm")
+        fuse_press(hwnd, (950, 830, 1420, 920), "確認合成")
+        gray, color = fuse_kind(hwnd, "result", 10)
+        pause(0.5)
+        name = fuse.result_name(grab(hwnd)[1])
+        print(f"  獲得：{name or '（讀不到名稱）'}")
+        fuse_press(hwnd, (700, 740, 1220, 860), "取得結果确认", 0.78)
+        fuse_kind(hwnd, "main")
+        pause(0.5)
+        hit = [t for t, _, _ in fuse.synth.TARGETS if name and name in t]
+        if action == "iv" and not hit:
+            snapshot(hwnd, "synth_nontarget")
+            print("抽到非目標 4 級（或讀不到名稱），先停下，等你確認 4 級材料的配方。")
+            return
+    print(f"已合成 {limit} 次，停下。")
+
+
 def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
     """開局獨立執行，避免回到大廳後重複開局。"""
     completed = set()
@@ -1367,6 +1467,8 @@ def main():
     parser.add_argument("--once", action="store_true", help="只判斷一次")
     parser.add_argument("--opening", action="store_true", help="只開局到主題包，搭配 --live 才會操作")
     parser.add_argument("--edit-team", action="store_true", help="搭配 --opening，在編隊確認前停止")
+    parser.add_argument("--synth", action="store_true", help="在商店或合成畫面做一次合成（目標四件、材料不夠先合 3 級）")
+    parser.add_argument("--synth-limit", type=int, default=1, help="搭配 --synth，最多合成幾次（預設 1）")
     parser.add_argument("--swap-team", action="store_true", help="搭配 --opening，把加成不是 +5 的隊員換成 +5 人格（浮士德不動）")
     parser.add_argument("--swap-limit", type=int, default=0, help="搭配 --swap-team，最多換幾位後就停在編隊頁（第一次建議 1）")
     args = parser.parse_args()
@@ -1391,6 +1493,14 @@ def main():
             pause(0.2)
         pause(1)
 
+    if args.synth:
+        if args.live:
+            return run_synth(hwnd, args.synth_limit)
+        gray, color = grab(hwnd)
+        print("畫面：", fuse.kind(gray, color))
+        if fuse.kind(gray, color) == "main":
+            print(fuse.decide(color)[:2], fuse.predicted_tier(color))
+        return
     if args.opening:
         return run_opening(hwnd, args.live, args.once, args.edit_team, args.swap_team, args.swap_limit)
     last, repeat, idle_since, idle_title = None, 0, None, None
