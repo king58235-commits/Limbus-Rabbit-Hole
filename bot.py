@@ -443,7 +443,7 @@ def theme_pack_screen(screen, color):
     if floor is None:
         return None
     FLOOR_FILE.write_text(str(floor))
-    print(f"  第 {floor} 層，卡包：{'、'.join(name for name, _ in packs)}，可刷新 {refreshes} 次")
+    print(f"  第 {floor} 層，卡包：{'、'.join(name for name, _ in packs)}，可刷新 {'？' if refreshes is None else refreshes} 次")
     normal = find(screen, "share/mirror/theme_pack/normal_assets.png")
     hard = find(screen, "share/mirror/theme_pack/hard_assets.png")
     current, wrong = ("困難", hard) if hard else ("普通", normal)
@@ -454,10 +454,13 @@ def theme_pack_screen(screen, color):
     picked = theme_pack.choose(floor, packs, refreshes)
     if picked:
         return [(f"拖動卡包 {picked[0]}", (picked[1], 500))]
+    if refreshes is None:
+        print("  讀不到剩餘刷新次數，先不刷新也不觀測（避免白花星芒）")
+        return None
     button = find(screen, "share/mirror/theme_pack/refresh_assets.png")
     if refreshes and button:
         return [(f"刷新卡包（剩 {refreshes} 次）", button)]
-    if floor >= 2:
+    if floor >= 2 and refreshes == 0:
         # 使用者指定：第 2 層以後刷新用完仍沒有目標包，就用主题卡包观测花星芒指定
         arrow = observing(screen)
         if arrow:
@@ -523,15 +526,29 @@ def run_observe(hwnd):
         pause(0.1)
         control.wheel(hwnd, notches)
 
+    shown = theme_pack.list_floor(snapshot(hwnd, "observe_scan"))
+    if shown != floor:
+        sys.exit(f"观测清單寫的是第 {shown} 層，記錄是第 {floor} 層，不選。畫面在 debug/observe_scan.png。")
+
+    # 首選整份清單都找不到，才找備用。
     # 先一次捲兩格快速找；跳過頭漏掉的話，再一格一格掃第二遍
-    for speed in (2, 1):
+    for keyword, speed in [(k, s) for k in theme_pack.WANTED.get(floor, []) for s in (2, 1)]:
+        print(f"  在觀測清單找「{keyword}」")
         scroll(30)  # 回最上面
-        pause(0.4)
+        pause(0.8)
+        patch = theme_pack.position_patch(floor, keyword, snapshot(hwnd, "observe_top"))
         previous, same = None, 0
         for _ in range(60):
             color = snapshot(hwnd, "observe_scan")
-            found = theme_pack.find_in_list(floor, color)
+            found = theme_pack.find_in_list(keyword, color)
             if found:
+                if found[1] is None:
+                    # 再找下去會花星芒買備用的
+                    sys.exit(f"「{found[0]}」已經在外面可以直接選，卻沒認出來。請按取消後手動選。"
+                             "畫面在 debug/observe_scan.png。")
+                if patch is not None and not theme_pack.same_patch(patch, color, found):
+                    sys.exit(f"找到「{found[0]}」，但不是清單固定位置 {theme_pack.LIST_POSITION[floor, keyword]} 那一包，"
+                             "不選。畫面在 debug/observe_top.png、observe_scan.png。")
                 print(f"  清單找到「{found[0]}」，點選 {found[1]}")
                 click(hwnd, found[1])
                 pause(1.0)
