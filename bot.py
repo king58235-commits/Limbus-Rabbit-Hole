@@ -24,6 +24,7 @@ import theme_pack
 import control
 import nodes
 import opening
+import settle as ending
 import team_swap
 import window_capture as win
 from floor_reward import best_card, read_cards, is_selected
@@ -197,6 +198,8 @@ def drag_map(hwnd, delta):
 
 
 GIVE_UP = "放棄這一局"
+# 自動判斷要放棄時，先停在確認視窗。--give-up 實機跑通後改成 True
+AUTO_GIVE_UP = False
 
 
 def map_screen(screen, color):
@@ -1250,6 +1253,10 @@ def recognize(screen, color):
     cancel = reward_warning(screen)
     if cancel:
         return "放棄獎勵提示", [("按取消，回去選獎勵", cancel)]
+    # 結算的彈窗長得像商店確認框，要先認
+    result = ending.step(screen, color)
+    if result:
+        return result
     replace = observe_replace(screen, color)
     if replace is not None:
         return "觀測替換確認", replace
@@ -1502,26 +1509,27 @@ def run_enhance(hwnd, limit=1):
     print(f"四件都看過了，這次強化 {done} 件。")
 
 
-def run_give_up(hwnd):
-    """地圖右上齒輪 → 放棄 → 確認視窗。第一次先停在確認視窗讓使用者核對，不按確認。"""
-    # TODO 未實機測試（2026-12-23）：使用者當時已離開那張地圖，先視為通過。
-    # 下次遇到避不掉的地圖時核對 debug/giveup_menu.png、giveup_confirm.png，
-    # 再補：按確認 → 結算（與打完整輪共用：通行證經驗 30 領、低於 30 不領）→ 回大廳 → 開局換人。補完前一定停在確認視窗。
+def run_give_up(hwnd, asked=False):
+    """地圖右上齒輪 → 放棄 → 确认。asked：使用者用 --give-up 指定放棄，不管有沒有路。
+
+    之後的結算由主迴圈處理（ending），回到大廳再重新開局。
+    """
     road = "share/mirror/road_in_mir/"
 
     def stop(message):
         snapshot(hwnd, "giveup_stopped")
         sys.exit(f"{message}，停止。請檢查 debug/giveup_stopped.png。")
 
-    # 放棄不能復原：換一張畫面重新判斷，結論一樣才往下
     pause(1)
     screen, color = grab(hwnd)
     if not find(screen, "share/mirror/mybus_default_distance.png"):
-        stop("要放棄時已經不在地圖上")
-    again = map_screen(screen, color)
-    if not again or again[0][0] != GIVE_UP:
-        print("  重新判斷後有路可走，不放棄")
-        return
+        stop("要放棄時不在地圖上")
+    if not asked:
+        # 放棄不能復原：換一張畫面重新判斷，結論一樣才往下
+        again = map_screen(screen, color)
+        if not again or again[0][0] != GIVE_UP:
+            print("  重新判斷後有路可走，不放棄")
+            return
     snapshot(hwnd, "giveup_map")
     gear = find(screen[:130, 1780:], road + "setting_assets.png", 0.85)
     if not gear:
@@ -1530,14 +1538,28 @@ def run_give_up(hwnd):
     shot = wait_screen(hwnd, lambda g, c: find(g, road + "forfeit_assets.png", 0.85), 5)
     if not shot:
         stop("設定選單裡找不到「放棄」")
-    snapshot(hwnd, "giveup_menu")
     tap(hwnd, find(shot[0], road + "forfeit_assets.png", 0.85))
     if not wait_screen(hwnd, lambda g, c: find(g, road + "towindow&forfeit_confirm_assets.png", 0.85), 5):
         stop("按了「放棄」但沒看到確認視窗")
     pause(0.5)
     color = snapshot(hwnd, "giveup_confirm")
-    print("  確認視窗文字：", " ".join(read(color[250:850, 400:1520]).txts or ()))
-    sys.exit("【預定停下，不是當掉】已停在放棄的確認視窗，請核對。畫面在 debug/giveup_confirm.png。")
+    button = ending.give_up_confirm(color)
+    if not button:
+        stop("確認視窗的文字不是「要终止迷宫探索吗」")
+    if not (asked or AUTO_GIVE_UP):
+        sys.exit("【預定停下，不是當掉】已停在放棄的確認視窗。要放棄就先按「取消」，再執行 --give-up --live。")
+    print("  確認放棄這一局")
+    ending.gave_up = True
+    tap(hwnd, button)
+
+
+def new_run():
+    """重新開局前把上一局留下的狀態歸零。"""
+    global node_clicks, map_drags, buying, refreshes, leaving
+    node_clicks = map_drags = refreshes = 0
+    buying = leaving = False
+    deselected.clear()
+    ending.reset()
 
 
 def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
@@ -1606,7 +1628,10 @@ def main():
     parser.add_argument("--enhance-limit", type=int, default=1, help="搭配 --enhance，最多強化幾件（預設 1）")
     parser.add_argument("--swap-team", action="store_true", help="搭配 --opening，把加成不是 +5 的隊員換成 +5 人格（浮士德不動）")
     parser.add_argument("--swap-limit", type=int, default=0, help="搭配 --swap-team，最多換幾位後就停在編隊頁（第一次建議 1）")
+    parser.add_argument("--give-up", action="store_true", help="在地圖上直接放棄這一局並重新開局，需搭配 --live")
     args = parser.parse_args()
+    if args.give_up and (not args.live or args.once or args.opening or args.synth or args.enhance):
+        parser.error("--give-up 只能搭配 --live")
     if args.edit_team and not args.opening:
         parser.error("--edit-team 需搭配 --opening")
     if (args.swap_team or args.swap_limit) and not args.opening:
@@ -1648,9 +1673,21 @@ def main():
         return
     if args.opening:
         return run_opening(hwnd, args.live, args.once, args.edit_team, args.swap_team, args.swap_limit)
+    if args.give_up:
+        run_give_up(hwnd, asked=True)
     last, repeat, idle_since, idle_title = None, 0, None, None
     while True:
-        title, actions = recognize(*grab(hwnd))
+        screen, color = grab(hwnd)
+        title, actions = recognize(screen, color)
+        if ending.finished and title is None and opening.next_step(screen, color)[0] == "大廳":
+            if not (args.live and ending.gave_up):
+                print("這一輪結束，已回到大廳。")
+                return
+            print("已放棄並回到大廳，重新開局（含換人）。")
+            new_run()
+            run_opening(hwnd, True, False, swap=True)
+            last, repeat, idle_since, idle_title = None, 0, None, None
+            continue
         state = (title, tuple(label for label, _ in actions or ()))
         if title != idle_title:  # 換了畫面，等待時間重新算
             idle_title, idle_since = title, None
