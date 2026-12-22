@@ -16,6 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import enhance
 import event
 import fuse
 import heal
@@ -1407,6 +1408,80 @@ def run_synth(hwnd, limit=1):
     print(f"已合成 {limit} 次，停下。")
 
 
+def stop_enhance(hwnd, message):
+    snapshot(hwnd, "enhance_stopped")
+    sys.exit(f"{message}，停止。請檢查 debug/enhance_stopped.png。")
+
+
+def enhance_kind(hwnd, *wants, seconds=6):
+    shot = wait_screen(hwnd, lambda g, c: enhance.kind(g, c) in wants, seconds)
+    if not shot:
+        stop_enhance(hwnd, f"等不到強化畫面 {wants}")
+    return shot
+
+
+def tap(hwnd, point):
+    click(hwnd, point)
+    pause(0.3)
+    park(hwnd)
+    pause(0.4)
+
+
+def run_enhance(hwnd, limit=1):
+    """商店強化：四件目標直接強化到 ++，最多 limit 件。"""
+    gray, color = enhance_kind(hwnd, "shop", "list")
+    if enhance.kind(gray, color) == "shop":
+        print("打開強化畫面")
+        tap(hwnd, find(gray, enhance.OPEN, 0.88))
+        enhance_kind(hwnd, "list")
+        pause(0.6)
+    done = 0
+    for name, *_ in fuse.synth.TARGETS:
+        gray, color = enhance_kind(hwnd, "list")
+        # 強化後清單可能重排，每件都重新找
+        point, bright = next((p, b) for n, p, b in enhance.targets(gray) if n == name)
+        if not point:
+            print(f"{name}：清單裡沒看到，略過")
+            continue
+        if not bright:
+            print(f"{name}：圖示是暗的，不能強化，略過")
+            continue
+        tap(hwnd, point)
+        gray, color = grab(hwnd)
+        plate = fuse.text(color, enhance.PLATE)
+        if not enhance.same_gift(name, plate):
+            stop_enhance(hwnd, f"要選「{name}」，畫面卻是「{plate}」")
+        if plate.endswith("++"):
+            print(f"{name}：已經是 ++")
+            continue
+        tap(hwnd, enhance.button(gray, enhance.ENHANCE))
+        gray, color = enhance_kind(hwnd, "confirm")
+        if not fuse.text(color, enhance.RESULT_PLATE).endswith("++"):
+            plus = enhance.plus_button(gray)
+            if not plus:
+                stop_enhance(hwnd, "找不到「++」按鈕")
+            tap(hwnd, plus)
+            gray, color = enhance_kind(hwnd, "confirm")
+        after = fuse.text(color, enhance.RESULT_PLATE)
+        if not (enhance.same_gift(name, after) and after.endswith("++")):
+            stop_enhance(hwnd, f"強化結果應是「{name}」++，讀到「{after}」")
+        cost, funds = enhance.cost_and_funds(color)
+        if cost is None or funds is None or funds < cost:
+            stop_enhance(hwnd, f"{name}：花費讀到 {cost}、經費讀到 {funds}，不夠或讀不到")
+        print(f"{name}：強化到 ++，花 {cost}（現有 {funds}）")
+        tap(hwnd, enhance.button(gray, enhance.CONFIRM))
+        pause(1)
+        color = enhance_kind(hwnd, "list", seconds=10)[1]
+        plate = fuse.text(color, enhance.PLATE)
+        if not plate.endswith("++"):
+            stop_enhance(hwnd, f"按了確認，但名稱讀到「{plate}」，沒看到 ++")
+        done += 1
+        if done >= limit:
+            print(f"已強化 {done} 件，停下。")
+            return
+    print(f"四件都看過了，這次強化 {done} 件。")
+
+
 def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
     """開局獨立執行，避免回到大廳後重複開局。"""
     completed = set()
@@ -1469,6 +1544,8 @@ def main():
     parser.add_argument("--edit-team", action="store_true", help="搭配 --opening，在編隊確認前停止")
     parser.add_argument("--synth", action="store_true", help="在商店或合成畫面做一次合成（目標四件、材料不夠先合 3 級）")
     parser.add_argument("--synth-limit", type=int, default=1, help="搭配 --synth，最多合成幾次（預設 1）")
+    parser.add_argument("--enhance", action="store_true", help="在商店或強化畫面把四件目標強化到 ++")
+    parser.add_argument("--enhance-limit", type=int, default=1, help="搭配 --enhance，最多強化幾件（預設 1）")
     parser.add_argument("--swap-team", action="store_true", help="搭配 --opening，把加成不是 +5 的隊員換成 +5 人格（浮士德不動）")
     parser.add_argument("--swap-limit", type=int, default=0, help="搭配 --swap-team，最多換幾位後就停在編隊頁（第一次建議 1）")
     args = parser.parse_args()
@@ -1493,6 +1570,16 @@ def main():
             pause(0.2)
         pause(1)
 
+    if args.enhance:
+        if args.live:
+            return run_enhance(hwnd, args.enhance_limit)
+        gray, color = grab(hwnd)
+        screen_kind = enhance.kind(gray, color)
+        print("畫面：", screen_kind)
+        if screen_kind == "list":
+            for name, point, bright in enhance.targets(gray):
+                print(f"  {name}：{'可強化' if bright else '暗的' if point else '沒看到'} {point or ''}")
+        return
     if args.synth:
         if args.live:
             return run_synth(hwnd, args.synth_limit)
