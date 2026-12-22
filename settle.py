@@ -28,6 +28,11 @@ def reset():
     failures, last_exp, progress, finished, gave_up = 0, None, None, False, False
 
 
+def button(color, label):
+    """畫面上完全符合 label 的按鈕文字位置。"""
+    return _where(_items(color), label, exact=True)
+
+
 def give_up_confirm(color):
     """「要终止迷宫探索吗」視窗的「确认」；文字不對回傳 None。"""
     items = _items(color)

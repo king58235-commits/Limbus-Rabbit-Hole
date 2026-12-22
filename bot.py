@@ -369,6 +369,11 @@ def tell_once(message):
         print(message)
 
 
+BOSS_FAILED = "頭目兩回合沒打死"
+BOSS_RETRIES = 3   # 使用者 12/23：最多重試 3 次，含第一次共打 4 輪，還沒過就放棄
+boss_retries = 0   # 目前這場戰鬥重試了幾次
+
+
 def is_floor4_boss(screen):
     """認背景門上的徽章。名字會被技能欄蓋住、頭目本體一直在動，都不可靠。
     實測：是這個頭目 0.8~1.0，其他畫面最高 0.39。"""
@@ -396,6 +401,8 @@ def battle_select(screen, color):
             return None
         if turn == 2:
             return [("頭目第 2 回合", portrait)]
+        if turn == 3:
+            return [(BOSS_FAILED, portrait)]
         if turn != 1:
             print(f"  頭目第 {turn} 回合的打法還沒設定，請手動打")
             return None
@@ -1553,10 +1560,54 @@ def run_give_up(hwnd, asked=False):
     tap(hwnd, button)
 
 
+def run_boss_failed(hwnd):
+    """第 4、5 層兩回合沒打死：重試關卡；重試用完就放棄關卡，回地圖走放棄流程。"""
+    global boss_retries
+
+    def stop(message):
+        snapshot(hwnd, "retry_stopped")
+        sys.exit(f"{message}，停止。請檢查 debug/retry_stopped.png。")
+
+    pause(1)
+    # 再讀一次回合數，避免看錯就重來
+    if read_price(grab(hwnd)[1], TURN_BOX) != 3:
+        print("  重新讀回合數不是 3，重新判斷")
+        return
+    snapshot(hwnd, "retry_turn3")
+    give_up = boss_retries >= BOSS_RETRIES
+    gear = find(grab(hwnd)[0][:130, 1780:], "share/battle/setting_assets.png", 0.7)
+    if not gear:
+        stop("找不到戰鬥右上角的設定齒輪")
+    tap(hwnd, (gear[0] + 1780, gear[1]))
+    if not wait_screen(hwnd, lambda g, c: find(g, "share/battle/normal_give_up_assets.png", 0.9), 5):
+        stop("戰鬥選單沒有打開")
+    pause(0.3)
+    button = ending.button(grab(hwnd)[1], "放弃关卡" if give_up else "重试关卡")
+    if not button:
+        stop("戰鬥選單裡找不到按鈕")
+    if not give_up:
+        boss_retries += 1
+        print(f"  重試關卡（第 {boss_retries}/{BOSS_RETRIES} 次）")
+        tap(hwnd, button)
+        # 按下後會先閃 DEFEAT、再載入；回到第 1 回合選招才算好
+        if not wait_screen(hwnd, lambda g, c: find(g, "share/battle/gear_right.png")
+                           and read_price(c, TURN_BOX) == 1, 60):
+            stop("重試後沒有回到第 1 回合")
+        return
+    print(f"  共打了 {BOSS_RETRIES + 1} 輪都沒過，放棄這一局")
+    if not AUTO_GIVE_UP:
+        sys.exit("【預定停下，不是當掉】已打開戰鬥選單，沒有按「放弃关卡」。想繼續打就按「继续游戏」；"
+                 "要放棄就按「放弃关卡」，回到地圖後執行 --give-up --live。")
+    tap(hwnd, button)
+    if not wait_screen(hwnd, lambda g, c: find(g, "share/mirror/mybus_default_distance.png"), 60):
+        stop("放棄關卡後沒有回到地圖")
+    run_give_up(hwnd, asked=True)
+
+
 def new_run():
     """重新開局前把上一局留下的狀態歸零。"""
-    global node_clicks, map_drags, buying, refreshes, leaving
-    node_clicks = map_drags = refreshes = 0
+    global node_clicks, map_drags, buying, refreshes, leaving, boss_retries
+    node_clicks = map_drags = refreshes = boss_retries = 0
     buying = leaving = False
     deselected.clear()
     ending.reset()
@@ -1629,7 +1680,11 @@ def main():
     parser.add_argument("--swap-team", action="store_true", help="搭配 --opening，把加成不是 +5 的隊員換成 +5 人格（浮士德不動）")
     parser.add_argument("--swap-limit", type=int, default=0, help="搭配 --swap-team，最多換幾位後就停在編隊頁（第一次建議 1）")
     parser.add_argument("--give-up", action="store_true", help="在地圖上直接放棄這一局並重新開局，需搭配 --live")
+    parser.add_argument("--loop", action="store_true",
+                        help="一輪接一輪：回到大廳就開局換人再打，直到按 F8 或停下，需搭配 --live")
     args = parser.parse_args()
+    if args.loop and (not args.live or args.once or args.opening or args.synth or args.enhance):
+        parser.error("--loop 只能搭配 --live")
     if args.give_up and (not args.live or args.once or args.opening or args.synth or args.enhance):
         parser.error("--give-up 只能搭配 --live")
     if args.edit_team and not args.opening:
@@ -1675,15 +1730,22 @@ def main():
         return run_opening(hwnd, args.live, args.once, args.edit_team, args.swap_team, args.swap_limit)
     if args.give_up:
         run_give_up(hwnd, asked=True)
+    rounds = {"完成": 0, "放棄": 0}
+    if args.loop:
+        # 掛機時不讓螢幕關閉或電腦睡眠，程式結束就恢復
+        win.ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)
     last, repeat, idle_since, idle_title = None, 0, None, None
     while True:
         screen, color = grab(hwnd)
         title, actions = recognize(screen, color)
-        if ending.finished and title is None and opening.next_step(screen, color)[0] == "大廳":
-            if not (args.live and ending.gave_up):
+        if (ending.finished or args.loop) and title is None and opening.next_step(screen, color)[0] == "大廳":
+            if ending.finished:
+                rounds["放棄" if ending.gave_up else "完成"] += 1
+                print(f"回到大廳。目前完成 {rounds['完成']} 輪、放棄 {rounds['放棄']} 輪。")
+            if not args.live or not (args.loop or ending.gave_up):
                 print("這一輪結束，已回到大廳。")
                 return
-            print("已放棄並回到大廳，重新開局（含換人）。")
+            print("重新開局（含換人）。")
             new_run()
             run_opening(hwnd, True, False, swap=True)
             last, repeat, idle_since, idle_title = None, 0, None, None
@@ -1713,6 +1775,8 @@ def main():
                 if actions[0][0].startswith("EGO 已選好"):
                     press(hwnd, 0x0D)
                     pause(3.0)
+                elif actions[0][0] == BOSS_FAILED:
+                    run_boss_failed(hwnd)
                 elif actions[0][0].startswith("頭目第 2 回合"):
                     run_boss_turn2(hwnd, actions[0][1])
                 elif actions[0][0].startswith("頭目戰"):
@@ -1721,8 +1785,9 @@ def main():
                     run_battle(hwnd, actions[0][1])
                 last = None
                 continue
-            global map_drags, node_clicks
+            global map_drags, node_clicks, boss_retries
             if title == "地圖":
+                boss_retries = 0  # 每場戰鬥各自計數
                 node_clicks += actions[0][0] != "拉地圖"
                 if node_clicks > MAX_NODE_CLICKS:
                     snapshot(hwnd, "stopped")
