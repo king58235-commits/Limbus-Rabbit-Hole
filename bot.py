@@ -196,6 +196,9 @@ def drag_map(hwnd, delta):
         control.button_up(hwnd)
 
 
+GIVE_UP = "放棄這一局"
+
+
 def map_screen(screen, color):
     global buying
     buying = False
@@ -222,8 +225,8 @@ def map_screen(screen, color):
         return None
     rank, direction, kind, node = max(options, key=lambda option: option[0])
     if rank[0] < 0:
-        print("  每條路都避不掉精銳／異想體遭遇戰，建議放棄這一局（程式不會自己按放棄）")
-        return None
+        print("  每條路都避不掉精銳／異想體遭遇戰，放棄這一局（使用者 12/23）")
+        return [(GIVE_UP, bus)]
     return [(f"點{direction}方節點（{kind or '種類不明'}）", node)]
 
 
@@ -1499,6 +1502,44 @@ def run_enhance(hwnd, limit=1):
     print(f"四件都看過了，這次強化 {done} 件。")
 
 
+def run_give_up(hwnd):
+    """地圖右上齒輪 → 放棄 → 確認視窗。第一次先停在確認視窗讓使用者核對，不按確認。"""
+    # TODO 未實機測試（2026-12-23）：使用者當時已離開那張地圖，先視為通過。
+    # 下次遇到避不掉的地圖時核對 debug/giveup_menu.png、giveup_confirm.png，
+    # 再補：按確認 → 結算（與打完整輪共用：通行證經驗 30 領、低於 30 不領）→ 回大廳 → 開局換人。補完前一定停在確認視窗。
+    road = "share/mirror/road_in_mir/"
+
+    def stop(message):
+        snapshot(hwnd, "giveup_stopped")
+        sys.exit(f"{message}，停止。請檢查 debug/giveup_stopped.png。")
+
+    # 放棄不能復原：換一張畫面重新判斷，結論一樣才往下
+    pause(1)
+    screen, color = grab(hwnd)
+    if not find(screen, "share/mirror/mybus_default_distance.png"):
+        stop("要放棄時已經不在地圖上")
+    again = map_screen(screen, color)
+    if not again or again[0][0] != GIVE_UP:
+        print("  重新判斷後有路可走，不放棄")
+        return
+    snapshot(hwnd, "giveup_map")
+    gear = find(screen[:130, 1780:], road + "setting_assets.png", 0.85)
+    if not gear:
+        stop("找不到右上角的設定齒輪")
+    tap(hwnd, (gear[0] + 1780, gear[1]))
+    shot = wait_screen(hwnd, lambda g, c: find(g, road + "forfeit_assets.png", 0.85), 5)
+    if not shot:
+        stop("設定選單裡找不到「放棄」")
+    snapshot(hwnd, "giveup_menu")
+    tap(hwnd, find(shot[0], road + "forfeit_assets.png", 0.85))
+    if not wait_screen(hwnd, lambda g, c: find(g, road + "towindow&forfeit_confirm_assets.png", 0.85), 5):
+        stop("按了「放棄」但沒看到確認視窗")
+    pause(0.5)
+    color = snapshot(hwnd, "giveup_confirm")
+    print("  確認視窗文字：", " ".join(read(color[250:850, 400:1520]).txts or ()))
+    sys.exit("【預定停下，不是當掉】已停在放棄的確認視窗，請核對。畫面在 debug/giveup_confirm.png。")
+
+
 def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
     """開局獨立執行，避免回到大廳後重複開局。"""
     completed = set()
@@ -1625,6 +1666,10 @@ def main():
                 sys.exit("畫面一直沒變，停止。")
             if title == "觀測清單":
                 run_observe(hwnd)
+                last = None
+                continue
+            if actions[0][0] == GIVE_UP:
+                run_give_up(hwnd)
                 last = None
                 continue
             if title == "戰鬥選招":
