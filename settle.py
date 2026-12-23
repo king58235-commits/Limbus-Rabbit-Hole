@@ -12,8 +12,8 @@ from vision import find
 
 FULL_EXP = 30
 MAX_READS = 3
-# 第一次先停在「是否领取奖励」讓使用者核對，確認後改成 True
-AUTO_CONFIRM = False
+# 經驗 x30 時自動按「是否领取奖励」的确认（12/23 實機核對過，使用者同意）；False 會停下
+AUTO_CONFIRM = True
 
 C = "share/mirror/claim_reward/"
 failures = 0       # 連續幾次讀不到經驗
@@ -63,7 +63,7 @@ def pass_exp(items):
     if not label:
         return None
     for text, (x, y) in items:
-        found = re.fullmatch(r"[xX×](\d{1,3})", text)
+        found = re.search(r"[xX×](\d{1,3})$", text)  # 前面的圖示偶爾會被讀成 0（「0x30」）
         if found and x > label[0] and abs(y - label[1]) < 25:
             return int(found[1])
     return None

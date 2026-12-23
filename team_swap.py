@@ -1,6 +1,7 @@
 """開局換人：把星芒加成不是 +5 的隊員，換成同一位罪人的第一張 +5 人格。
 
-編隊頁的 +5 是青色，其他加成是黃色；人格清單頁的 +5 沒有青色，改用 OCR 讀數字。
+兩個畫面都直接讀卡片上的加成數字。編隊頁青色格子是有特殊加成的罪人（數字會和 +40% 交替閃），一律算滿；
+一般的 +5 是黃色，不能用顏色分辨。
 浮士德（第 2 格）固定不換。
 """
 import re
@@ -20,18 +21,35 @@ def _cyan(color, box):
     return int(mask.sum())
 
 
-def team_slots(color):
-    """編隊頁 12 格：回傳 (格號, 點擊座標, 是否已 +5)。"""
+def _read_plus(crop):
+    """讀「+N」，讀不到回傳 None。"""
+    crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    result = engine()(crop, use_det=False, use_cls=False, use_rec=True)
+    if not result.txts or not result.scores or result.scores[0] < 0.5:
+        return None
+    m = re.search(r"\+([0-5])$", result.txts[0].replace(" ", ""))
+    return int(m.group(1)) if m else None
+
+
+def team_bonuses(color):
+    """編隊頁 12 格的加成（0~5），讀不到是 None。"""
     out = []
     for i in range(12):
         row, col = divmod(i, 6)
         x, y = 480 + 198 * col, (262, 560)[row]
-        out.append((i, (440 + 198 * col, (360, 660)[row]), _cyan(color, (x + 15, y, x + 70, y + 55)) >= 80))
+        special = _cyan(color, (x + 22, y + 38, x + 56, y + 80)) >= 80
+        bonus = 5 if special else None
+        for top, left in ((6, 18), (3, 18), (8, 14)):  # 讀不到就換個裁切範圍再讀
+            if bonus is None:
+                bonus = _read_plus(color[y + top:y + top + 36, x + left:x + 64])
+        out.append(bonus)
     return out
 
 
-def need_swap(color):
-    return [(i, point) for i, point, full in team_slots(color) if i != FAUST_SLOT and not full]
+def need_swap(bonuses):
+    """浮士德以外沒滿 +5 的格：[(格號, 點擊座標)]。讀不到的也列入，點進清單再看。"""
+    return [(i, (440 + 198 * (i % 6), (360, 660)[i // 6]))
+            for i, bonus in enumerate(bonuses) if i != FAUST_SLOT and bonus != 5]
 
 
 def on_swap_screen(gray):
@@ -46,12 +64,7 @@ def _card_origin(i):
 def read_bonus(color, i):
     """人格清單第 i 張卡右上角的加成，讀不到回傳 None。"""
     x, y = _card_origin(i)
-    crop = cv2.resize(color[y + 40:y + 82, x + 148:x + 200], None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    result = engine()(crop, use_det=False, use_cls=False, use_rec=True)
-    if not result.txts or not result.scores or result.scores[0] < 0.5:
-        return None
-    m = re.fullmatch(r"\+([0-5])", result.txts[0].replace(" ", ""))
-    return int(m.group(1)) if m else None
+    return _read_plus(color[y + 40:y + 82, x + 148:x + 200])
 
 
 def has_bonus(color, i):

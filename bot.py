@@ -992,35 +992,51 @@ def boss_row_slots(color):
     return (int(right_x - (count - 1) * spacing), int(row_y + 1.12 * spacing)), int(spacing)
 
 
-def enemy_slots(color):
+def enemy_slots(color, strict=True):
     """回傳 (對面最左邊行動槽的位置, 槽間距)，找不到回傳 None。
 
-    用槽上方的部位圖示定位；最左邊那個常被箭頭蓋住，所以由認得到的
-    最右邊往左推。鏡頭遠近會變，比幾種大小。"""
+    用槽上方的部位圖示定位，再往左右一格一格看圖示和下面的黃色速度數字。
+    數到剛好 BOSS_SLOTS 格才算；strict=False 時不足也接受，用看得到的最左格。"""
     if current_floor() == 5:
         return boss_row_slots(color)
-    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)[180:700, 600:1650]
-    best = []
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    x0, y0, x1, y1 = 600, 180, 1650, 700
+    best = None  # (分數, x, y, 比例, 圖示)
     # 拖曳中行動槽會亮起來，圖示明暗不同，兩種範本都比
     for name in ("slot_part", "slot_part_lit"):
         icon = load_gray(TEMPLATE_DIR / f"{name}.png")
         for scale in SLOT_SCALES:
-            image = cv2.resize(icon, None, fx=scale, fy=scale)
-            ys, xs = np.nonzero(cv2.matchTemplate(gray, image, cv2.TM_CCOEFF_NORMED) >= 0.75)
-            points = []
-            for x, y in sorted(zip(xs, ys)):
-                center = (int(x) + 600 + image.shape[1] // 2, int(y) + 180 + image.shape[0] // 2)
-                if all(abs(center[0] - px) > 20 for px, _ in points):
-                    points.append(center)
-            if len(points) > len(best):
-                best, best_scale = points, scale
-    if len(best) < 2:
+            score, (x, y) = match(gray[y0:y1, x0:x1], cv2.resize(icon, None, fx=scale, fy=scale))
+            if score >= 0.75 and (best is None or score > best[0]):
+                best = (score, x + x0, y + y0, scale)
+    if not best:
         return None
-    right_x, right_y = max(best)
-    spacing = 56 * best_scale
-    left_x = right_x - (BOSS_SLOTS - 1) * spacing
-    first = (int(left_x), int(right_y + 65 * best_scale))
-    return first, int(spacing)
+    _, sx, sy, scale = best
+    spacing = 56 * scale
+    icons = [cv2.resize(load_gray(TEMPLATE_DIR / f"{name}.png"), None, fx=scale * f, fy=scale * f)
+             for name in ("slot_part", "slot_part_lit") for f in (0.95, 1, 1.05)]
+    hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)
+    yellow = (hsv[..., 0] >= 18) & (hsv[..., 0] <= 35) & (hsv[..., 1] > 110) & (hsv[..., 2] > 200)
+
+    def occupied(x):
+        """有槽：圖示 0.54 以上或被箭頭蓋住但有數字；沒槽：圖示 0.36 以下、沒數字（12/23 實測）。"""
+        x, r = int(x), int(24 * scale)
+        area = gray[int(sy) - r:int(sy) + r, max(x - r, 0):x + r]
+        if any(area.shape[0] < i.shape[0] or area.shape[1] < i.shape[1] for i in icons):
+            return False
+        score = max(match(area, i)[0] for i in icons)
+        digit = yellow[int(sy + 12 * scale):int(sy + 38 * scale), max(x - int(9 * scale), 0):x + int(9 * scale)].mean()
+        return score >= 0.6 or (score >= 0.42 and digit > 0.03)
+
+    left = right = 0
+    while left > -BOSS_SLOTS and occupied(sx + (left - 1) * spacing):
+        left -= 1
+    while right < BOSS_SLOTS and occupied(sx + (right + 1) * spacing):
+        right += 1
+    count = right - left + 1
+    if count != BOSS_SLOTS and (strict or count < 2):
+        return None
+    return (int(sx + left * spacing), int(sy + 65 * scale)), int(spacing)
 
 
 def first_enemy_slot(color):
@@ -1070,6 +1086,14 @@ def drag_to_enemy_slot(hwnd, card=None):
             if attempt > 1 and on_enemy_slot(shot):
                 break
             slots = enemy_slots(shot)
+            for _ in range(6):  # 特效、箭頭會暫時蓋住，多看幾次
+                if slots or found:
+                    break
+                pause(0.4)
+                shot = snapshot(hwnd, f"boss_2_drag_{attempt}")
+                slots = enemy_slots(shot)
+            if not slots and not found:
+                slots = enemy_slots(shot, strict=False)
             target = None
             if slots and same_slot(slots[0], found, slots[1]):
                 target, spacing = slots
@@ -1355,6 +1379,18 @@ def on_team_page(gray, color):
     return opening.next_step(gray, color, ())[0] == "鏡牢隊伍"
 
 
+def read_team(hwnd):
+    """讀編隊頁 12 格的加成。連續兩次讀到一樣才算數；一直讀不穩就用最後一次的結果。"""
+    last = None
+    for _ in range(6):
+        bonuses = team_swap.team_bonuses(grab(hwnd)[1])
+        if bonuses == last and None not in bonuses:
+            break
+        last = bonuses
+        pause(0.2)
+    return bonuses
+
+
 def swap_team(hwnd, limit=0):
     """編隊頁：浮士德以外、加成不是 +5 的隊員，換成同一位罪人第一張 +5 人格。回傳換了幾位。"""
     done, tried = 0, set()
@@ -1363,12 +1399,16 @@ def swap_team(hwnd, limit=0):
         if not shot:
             snapshot(hwnd, "swap_stopped")
             sys.exit("等不到編隊頁，停止。請檢查 debug/swap_stopped.png。")
-        todo = [s for s in team_swap.need_swap(shot[1]) if s[0] not in tried]
+        bonuses = read_team(hwnd)
+        todo = [s for s in team_swap.need_swap(bonuses) if s[0] not in tried]
+        if not tried:
+            shown = "、".join("讀不到" if b is None else f"+{b}" for b in bonuses)
+            print(f"編隊加成：{shown}；要換的格：{[i + 1 for i, _ in todo] or '無'}")
         if not todo or (limit and done >= limit):
             return done
         slot, point = todo[0]
         tried.add(slot)
-        print(f"換人：第 {slot + 1} 格不是 +5，開啟人格清單")
+        print(f"換人：第 {slot + 1} 格是 {'讀不到' if bonuses[slot] is None else f'+{bonuses[slot]}'}，開啟人格清單")
         click(hwnd, point)
         pause(0.3)
         park(hwnd)
@@ -1841,7 +1881,7 @@ def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
             return
         if swap and title == "鏡牢隊伍" and not swapped:
             if once or not live:
-                print("要換人的格：", [i + 1 for i, _ in team_swap.need_swap(color)])
+                print("要換人的格：", [i + 1 for i, _ in team_swap.need_swap(team_swap.team_bonuses(color))])
                 return
             count = swap_team(hwnd, swap_limit)
             swapped = True
