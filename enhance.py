@@ -14,6 +14,7 @@ PLATE = (460, 265, 835, 400)        # 清單畫面左上的飾品名稱
 RESULT_PLATE = (1190, 265, 1685, 400)  # 確認視窗右側「強化後」的名稱
 FUNDS = (1470, 125, 1552, 185)
 COST = (460, 745, 540, 800)
+PLUS_COST = 300                     # 直接強化到 ++（明镜止水、美感都是，12/23 實測）
 BUTTONS = (950, 830, 1420, 920)     # 右下「强化／确认」
 OPEN = "share/mirror/shop/enhance_gifts_assets.png"
 ENHANCE = "zh_cn/mirror/shop/power_up_assets.png"

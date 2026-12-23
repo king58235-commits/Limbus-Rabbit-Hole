@@ -5,9 +5,11 @@
 - 4 級：2 件 3 級 + 1 件 2 級
 - 材料不夠：優先用 3 件 2 級合成 3 級，關鍵詞隨便；1 級可以當材料
 - 「銳利的針與線」「煙斗」不能當材料
-- 抽到非目標 4 級：先停下（4 級可當材料，但配方使用者還沒示範）
+- 抽到非目標 4 級：留著，用其他材料繼續合（使用者 12/23 示範）
+- 每次合成都勾「祈愿」（5 星芒），可在 settings.json 關掉（使用者 12/23）
 """
 import cv2
+import numpy as np
 
 import synth
 from ocr import read
@@ -41,21 +43,75 @@ def kind(gray, color):
     return None
 
 
-def decide(color):
-    """回傳 (動作, 說明, 要放的格子, 關鍵詞)。動作：iv / make3 / make2 / done / stop。"""
+def label(gray, center):
+    """格子裡是不能用的飾品回傳 'protected'，目標回傳名稱，其他回傳 None。"""
+    # 煙斗在不同位置只有 0.81~0.89，其他飾品都不到 0.6（12/23 實測）
+    if any(synth.slot_has(gray, center, image, 0.7) for image in synth.PROTECTED.values()):
+        return "protected"
+    return next((n for n, _, image in synth.TARGETS if synth.slot_has(gray, center, image)), None)
+
+
+def visible_gifts(color):
+    """目前畫面看得到的飾品 [(等級, 標籤, 位置)]。"""
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
-    slots = synth.find_slots(color)
-    owned, materials = set(), {1: [], 2: [], 3: []}
-    other_iv = 0
-    for tier, center in slots:
-        if any(synth.slot_has(gray, center, image, 0.85) for image in synth.PROTECTED.values()):
-            continue
-        if tier == 4:
-            hit = [n for n, _, image in synth.TARGETS if synth.slot_has(gray, center, image)]
-            owned.update(hit)
-            other_iv += not hit
-        elif tier in materials:
-            materials[tier].append(center)
+    return [(tier, label(gray, center), center) for tier, center in synth.find_slots(color)]
+
+
+class GiftList:
+    """把邊捲邊截的清單接成一張長圖，記住每件飾品在長圖上的位置。"""
+    X0, Y0, X1, Y1 = 950, 330, 1660, 740
+    PROBE = 190            # 用畫面最上面這麼高的一條去長圖裡找位置
+    TOP, BOTTOM = 382, 692  # 格子中心在這範圍內才完整看得到
+
+    def __init__(self):
+        self.long = None
+        self.gifts = []  # [等級, 標籤, (欄, 長圖上的 y)]
+
+    def view(self, color):
+        return cv2.cvtColor(color[self.Y0:self.Y1, self.X0:self.X1], cv2.COLOR_BGR2GRAY)
+
+    def locate(self, color):
+        """目前畫面最上緣在長圖上的 y；對不上回傳 None。"""
+        result = cv2.matchTemplate(self.long, self.view(color)[:self.PROBE], cv2.TM_CCOEFF_NORMED)
+        _, score, _, (_, y) = cv2.minMaxLoc(result)
+        return y if score >= 0.7 else None
+
+    def add(self, color):
+        """加入一張畫面，回傳它在長圖上的 y；接不起來回傳 None。"""
+        view = self.view(color)
+        if self.long is None:
+            self.long, y = view, 0
+        else:
+            y = self.locate(color)
+            if y is None:
+                return None
+            extra = y + view.shape[0] - self.long.shape[0]
+            if extra > 0:
+                self.long = np.vstack([self.long, view[-extra:]])
+        for tier, name, (cx, cy) in visible_gifts(color):
+            if not self.TOP <= cy <= self.BOTTOM:
+                continue
+            spot = (round((cx - 1012) / synth.COLUMN_STEP), cy - self.Y0 + y)
+            if not any(c == spot[0] and abs(sy - spot[1]) < 40 for _, _, (c, sy) in self.gifts):
+                self.gifts.append((tier, name, spot))
+        self.gifts.sort(key=lambda gift: (round(gift[2][1] / 40), gift[2][0]))
+        return y
+
+    def on_screen(self, spot, y):
+        """長圖上的位置換成畫面座標；看不完整時回傳要捲的方向（1 往上、-1 往下）。"""
+        cy = spot[1] - y + self.Y0
+        if cy < self.TOP:
+            return 1
+        if cy > self.BOTTOM:
+            return -1
+        return 1012 + synth.COLUMN_STEP * spot[0], cy
+
+
+def decide(gifts):
+    """gifts 是 [(等級, 標籤, 位置)]。
+    回傳 (動作, 說明, 要放的位置, 關鍵詞)。動作：iv / make3 / make2 / done / stop。"""
+    owned = {name for _, name, _ in gifts if name and name != "protected"}
+    materials = {tier: [spot for t, name, spot in gifts if t == tier and not name] for tier in (1, 2, 3)}
     have = {t: len(v) for t, v in materials.items()}
     info = f"III {have[3]}、II {have[2]}、I {have[1]}，已有目標：{'、'.join(sorted(owned)) or '無'}"
     missing = [(n, keyword) for n, keyword, _ in synth.TARGETS if n not in owned]
@@ -69,6 +125,13 @@ def decide(color):
     if have[1] >= 3:
         return "make2", f"缺 {name}，材料不夠，用 3 件 I 合成 II。{info}", materials[1][:3], ANY_KEYWORD
     return "stop", f"缺 {name}，材料不夠（II 少於 3、I 少於 3），停下。{info}", [], None
+
+
+def wish_box(gray):
+    """還沒勾的「祈愿」格子位置；已經勾了或看不到回傳 None。"""
+    x0, y0, x1, y1 = 360, 720, 760, 800
+    pos = find(gray[y0:y1, x0:x1], "share/mirror/shop/fuse_use_starlight_assets.png", 0.9)
+    return (x0 + pos[0], y0 + pos[1]) if pos else None
 
 
 def predicted_tier(color):

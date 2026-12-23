@@ -31,9 +31,10 @@ def _runs(row):
     return int(np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8)))) == 1))
 
 
-def find_slots(color):
+def find_slots(color, column_x=COLUMN_X, column_step=COLUMN_STEP, top=LIST_AREA[1]):
     """用等級徽章找出清單裡看得到的飾品，回傳 [(等級, 格子中心)]。"""
-    x0, y0, x1, y1 = LIST_AREA
+    x0, _, x1, y1 = LIST_AREA
+    y0 = top
     blue, green, red = (color[y0:y1, x0:x1][..., i].astype(int) for i in range(3))
     mask = ((red > 230) & (green > 175) & (green < 215) & (blue < 45)).astype(np.uint8)
     # 同一個徽章的幾根直條併成一塊
@@ -42,12 +43,12 @@ def find_slots(color):
     slots = []
     for index in range(1, count):
         x, y, w, h, _ = stats[index]
-        offset = (x + x0 - COLUMN_X) % COLUMN_STEP
-        if h < 18 or w > 55 or min(offset, COLUMN_STEP - offset) > 14:
+        offset = (x + x0 - column_x) % column_step
+        if h < 18 or w > 55 or min(offset, column_step - offset) > 14:
             continue  # 不是徽章（例如 ++ 或圖示裡的黃色）
         part = mask[y:y + h, x:x + w] & (labels[y:y + h, x:x + w] == index)
-        top, bottom = _runs(part[3]), _runs(part[-4])
-        tier = 4 if top == 3 and bottom == 2 else bottom
+        upper, lower = _runs(part[3]), _runs(part[-4])
+        tier = 4 if upper == 3 and lower == 2 else lower
         if 1 <= tier <= 4:
             slots.append((tier, (int(x + x0 + 50), int(y + y0 + 50))))
     return sorted(slots, key=lambda s: (round(s[1][1] / 40), s[1][0]))

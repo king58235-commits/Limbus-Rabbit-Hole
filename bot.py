@@ -24,6 +24,8 @@ import theme_pack
 import control
 import nodes
 import opening
+import sell
+import settings
 import settle as ending
 import team_swap
 import window_capture as win
@@ -146,12 +148,23 @@ def least_danger(screen, color, node, found, seen=None):
     return seen[node]
 
 
-BUS_TARGET = (220, 530)  # 公車想放的位置：三條路都不被上下的介面蓋住，右邊看得最遠
-BUS_TOLERANCE = 110
+# 公車想放的位置：越靠左，右邊看得越遠。地圖固定三排、間距 320，
+# 公車在哪一排決定要放多高，三排才會同時看得到。
+# 上排不能太靠左，會被左上角的樓層名稱和飾品列蓋住而認不出來（12/23 實機卡住過）
+BUS_AT = {"上": (470, 190), "中": (220, 460), "下": (220, 780)}
+BUS_TOLERANCE = (110, 60)
+ROW_GAP = 320
+seen_rows = {"上": None, "下": None}  # 公車的上面、下面有沒有節點；None 是還沒看過
 MAX_NODE_CLICKS = 3      # 點了節點卻一直還在地圖上，幾次後停
 node_clicks = 0
-MAX_MAP_DRAGS = 2        # 地圖拉到邊界就拉不動了，試幾次後照目前的位置判斷
+MAX_MAP_DRAGS = 4        # 地圖拉到邊界就拉不動了，試幾次後照目前的位置判斷
 map_drags = 0
+
+
+def find_bus(screen):
+    """公車位置。左上角會被樓層名稱蓋住，那一塊放寬門檻（實測被蓋住 0.76，其他畫面最高 0.59）。"""
+    name = "share/mirror/mybus_default_distance.png"
+    return find(screen, name) or find(screen[:300, :520], name, 0.7)
 
 
 def drag_map(hwnd, delta):
@@ -170,13 +183,14 @@ def drag_map(hwnd, delta):
     control.button_down(hwnd)
     try:
         pause(0.2)
-        last, stuck = None, 0
+        last, stuck, goal = None, 0, None
         for _ in range(10):
-            bus = find(grab(hwnd)[0], "share/mirror/mybus_default_distance.png")
+            bus = find_bus(grab(hwnd)[0])
             if not bus:
                 break  # 看不到公車就不要再拖
-            error = (BUS_TARGET[0] - bus[0], BUS_TARGET[1] - bus[1])
-            if max(abs(error[0]), abs(error[1])) <= BUS_TOLERANCE // 2:
+            goal = goal or (bus[0] + dx, bus[1] + dy)
+            error = (goal[0] - bus[0], goal[1] - bus[1])
+            if abs(error[0]) <= BUS_TOLERANCE[0] // 2 and abs(error[1]) <= BUS_TOLERANCE[1] // 2:
                 break
             stuck = stuck + 1 if last and abs(bus[0] - last[0]) + abs(bus[1] - last[1]) < 8 else 0
             if stuck >= 2:
@@ -202,16 +216,37 @@ GIVE_UP = "放棄這一局"
 AUTO_GIVE_UP = False
 
 
+def bus_row(bus, found):
+    """公車在第幾排（上、中、下）；還不能確定時回傳中，先放中間看上下兩邊。"""
+    for side, sign in (("上", -1), ("下", 1)):
+        y = bus[1] + 37 + sign * ROW_GAP
+        near = any(abs(node[1] - y) < 60 for _, node, _ in found)
+        if near:
+            seen_rows[side] = True
+            # 同一邊看到兩排，另一邊就沒有了
+            if any(abs(node[1] - y - sign * ROW_GAP) < 60 for _, node, _ in found):
+                seen_rows["下" if side == "上" else "上"] = False
+        elif 100 < y < 920 and seen_rows[side] is None:
+            seen_rows[side] = False
+    if seen_rows["上"] is False and seen_rows["下"]:
+        return "上"
+    if seen_rows["下"] is False and seen_rows["上"]:
+        return "下"
+    return "中"
+
+
 def map_screen(screen, color):
     global buying
     buying = False
     global map_drags
-    bus = find(screen, "share/mirror/mybus_default_distance.png")
+    bus = find_bus(screen)
     height, width = screen.shape
-    offset = (BUS_TARGET[0] - bus[0], BUS_TARGET[1] - bus[1])
-    if max(abs(offset[0]), abs(offset[1])) > BUS_TOLERANCE and map_drags < MAX_MAP_DRAGS:
-        return [("拉地圖", offset)]
     found = nodes.detect(color)
+    goal = BUS_AT[bus_row(bus, found)]
+    offset = (goal[0] - bus[0], goal[1] - bus[1])
+    placed = abs(offset[1]) <= BUS_TOLERANCE[1]
+    if (abs(offset[0]) > BUS_TOLERANCE[0] or not placed) and map_drags < MAX_MAP_DRAGS:
+        return [("拉地圖", offset)]
     options = []
     for direction, (dx, dy) in ROADS.items():
         node = (bus[0] + dx, bus[1] + dy)
@@ -228,6 +263,9 @@ def map_screen(screen, color):
         return None
     rank, direction, kind, node = max(options, key=lambda option: option[0])
     if rank[0] < 0:
+        if not placed:
+            print("  看得到的路都避不掉危險節點，但地圖沒拉到三排都看得到的位置，不判定放棄")
+            return None
         print("  每條路都避不掉精銳／異想體遭遇戰，放棄這一局（使用者 12/23）")
         return [(GIVE_UP, bus)]
     return [(f"點{direction}方節點（{kind or '種類不明'}）", node)]
@@ -247,7 +285,7 @@ REFRESH_LIMIT = 6       # 保險：價格讀錯時，一間店最多刷幾次
 REFRESH_PRICE_BOX = (1455, 222, 1545, 252)
 
 HEAL_FLOORS = (4, 5)
-STAY_FLOORS = (4,)        # 這層不自動離開：要合成強化（還沒接上）
+CRAFT_FLOORS = (4,)       # 離開前要合成、強化
 refreshes = 0    # 目前這間店刷了幾次
 leaving = False  # 按過「離開」，下一個確認框才可以按
 
@@ -263,53 +301,56 @@ def current_floor():
         return None
 
 
-def unsold_tier3(screen, color):
-    """回傳第一件買得了的 3 級飾品位置。買過或錢不夠的徽章還在，
+def unsold_gift(screen, color):
+    """回傳第一件買得了的飾品（等級, 位置），4 級優先於 3 級（使用者 12/23：4 級全買）。買過或錢不夠的徽章還在，
     但上方多了「已购买」或「经费不足」。"""
-    badges = find_all(screen, "share/mirror/shop/level_III_to_buy.png", 0.82)
+    badges = [(tier, point) for tier, name in ((4, "IV"), (3, "III"))
+              for point in find_all(screen, f"share/mirror/shop/level_{name}_to_buy.png", 0.82)]
     if not badges:
         return None
     result = read(color)
     sold = [box.mean(axis=0) for box, text in zip(result.boxes, result.txts) if "已购" in text or "不足" in text]
-    for x, y in badges:
+    for tier, (x, y) in badges:
         if not any(-40 < sx - x < 100 and -70 < sy - y < 20 for sx, sy in sold):
-            return x, y
+            return tier, (x, y)
     return None
 
 
 def shop(screen, color):
-    """有 3 級飾品就買；沒有就刷新，刷新太貴就離開。"""
+    """有 4 級、3 級飾品就買；沒有就刷新，刷新太貴就離開。"""
     global buying, refreshes, leaving
     # 使用者規定：第 4、5 層先治療，再買飾品和刷新
     if current_floor() in HEAL_FLOORS and not heal.sanity_full(color):
         return [("治療浮士德（理智未滿 45）", heal.HEAL_BUTTON)]
-    tier3 = unsold_tier3(screen, color)
-    if tier3:
+    if crafted:  # 合成強化完就走，不再買
+        leaving = True
+        return [("離開商店", find(screen, "zh_cn/mirror/shop/leave_assets.png"))]
+    gift = unsold_gift(screen, color)
+    if gift:
         buying = True
-        return [("點 3 級飾品", tier3)]
+        return [(f"點 {gift[0]} 級飾品", gift[1])]
     price = read_price(color, REFRESH_PRICE_BOX)
     if price is None:
         print("  讀不到刷新價格")
         return None
     # 免費時的「0」常被讀成其他單一數字；個位數一律當作很便宜
-    print(f"  沒看到 3 級飾品，刷新價格讀到 {price}")
+    print(f"  沒看到買得起的 3、4 級飾品，刷新價格讀到 {price}")
     if price <= REFRESH_MAX_PRICE and refreshes < REFRESH_LIMIT:
         button = find(screen, "share/mirror/shop/refresh_assets.png", 0.8)
         if not button:
             return None
         return [(f"刷新（第 {refreshes + 1} 次）", button)]
-    if current_floor() in STAY_FLOORS:
-        sys.exit(f"【預定停下，不是當掉】第 {current_floor()} 層商店：請合成強化，"
-                 "自己按「離開」後再重跑。")
+    if current_floor() in CRAFT_FLOORS and not crafted:
+        return [(CRAFT, find(screen, "share/mirror/shop/fuse_gift_assets.png", 0.88))]
     leaving = True
     return [("離開商店", find(screen, "zh_cn/mirror/shop/leave_assets.png"))]
 
 
 def leave_confirm(screen, color):
-    global leaving, refreshes
+    global leaving, refreshes, crafted
     if not leaving:
         return None
-    leaving, refreshes = False, 0
+    leaving, refreshes, crafted = False, 0, False
     return [("確認離開",
              find(screen, "share/mirror/shop/leave_shop_confirm_assets.png"))]
 
@@ -811,8 +852,11 @@ def drag_to_ego(hwnd, left, right, slot):
         control.button_up(hwnd)
 
 
+SANITY_READS = 40
+
+
 def is_corroded(color, box=SANITY_BOX):
-    """紅底只用來篩選疑似負理智。只有讀到完整的 -45 才能跳過選 EGO。"""
+    """紅底只用來篩選疑似負理智。只有讀到完整的 -45 才算侵蝕；紅底但讀不清楚回傳 None。"""
     x0, y0, x1, y1 = box
     crop = color[y0:y1, x0:x1]
     blue, green, red = (crop[..., i].astype(int) for i in range(3))
@@ -820,9 +864,19 @@ def is_corroded(color, box=SANITY_BOX):
     if red_ratio <= 0.15:
         return False
     sanity = read_negative_sanity(crop)
-    if sanity is None:
-        sys.exit("紅底理智數字辨識不清，無法確認是否侵蝕，停止選招。")
-    return sanity == -45
+    return None if sanity is None else sanity == -45
+
+
+def check_corroded(hwnd, name, box=SANITY_BOX):
+    """侵蝕時 WARNING 動畫會一直蓋住理智數字，讀不清楚就重新截圖再讀。
+
+    實測（12/23）每張約三成讀得到，最長連續 8 張讀不到。"""
+    for _ in range(SANITY_READS):
+        result = is_corroded(snapshot(hwnd, name), box)
+        if result is not None:
+            return result
+        pause(0.25)
+    sys.exit(f"紅底理智數字讀了 {SANITY_READS} 次都不清楚，無法確認是否侵蝕，停止選招。")
 
 
 def open_ego_list(hwnd, portrait, tries=3, sanity_box=None):
@@ -838,7 +892,7 @@ def open_ego_list(hwnd, portrait, tries=3, sanity_box=None):
         card = find_ego_card(snapshot(hwnd, "battle_1_ego_list"), "空洞")
         if card:
             return card
-        if is_corroded(snapshot(hwnd, "battle_1_ego_list"), sanity_box or SANITY_BOX):
+        if check_corroded(hwnd, "battle_1_ego_list", sanity_box or SANITY_BOX):
             return None  # 侵蝕中打不開清單
         print(f"  清單沒打開（第 {attempt} 次），稍等再試")
         pause(1.5)
@@ -847,7 +901,7 @@ def open_ego_list(hwnd, portrait, tries=3, sanity_box=None):
 
 def run_normal_ego(hwnd, portrait):
     """第 4 層頭目：正常使用空洞（不超頻）：開清單 → 點一下空洞 → P → Enter。"""
-    if is_corroded(snapshot(hwnd, "battle_0_start")):
+    if check_corroded(hwnd, "battle_0_start"):
         print("  理智 -45，直接按 P")
         finish_turn(hwnd)
         return
@@ -1071,7 +1125,7 @@ def run_boss_turn2(hwnd, portrait):
     px, py = portrait
     sanity_box = (px + 7, py + 27, px + 49, py + 59)
     cards = [(px + 2, py - 127), (px + 115, py - 127)]
-    if is_corroded(snapshot(hwnd, "battle_0_start"), sanity_box):
+    if check_corroded(hwnd, "battle_0_start", sanity_box):
         sys.exit("第 2 回合理智 -45，打法沒設定，請手動打。")
     card = open_ego_list(hwnd, portrait, sanity_box=sanity_box)
     if not card:
@@ -1107,7 +1161,7 @@ def run_boss_turn2(hwnd, portrait):
 
 def run_battle(hwnd, portrait):
     """1~3 層：超頻空洞、按 P（沒選到才手動選）、按 Enter。"""
-    if is_corroded(snapshot(hwnd, "battle_0_start")):
+    if check_corroded(hwnd, "battle_0_start"):
         print("  理智 -45，直接按 P")
         finish_turn(hwnd)
         return
@@ -1278,6 +1332,8 @@ def recognize(screen, color):
             if actions is None and handler is gift_obtained:
                 continue
             return title, actions
+    if find_bus(screen):  # 公車被左上角的樓層名稱蓋住
+        return "地圖", map_screen(screen, color)
     return None, None
 
 
@@ -1365,81 +1421,229 @@ def fuse_press(hwnd, box, label, threshold=0.85):
     park(hwnd)
 
 
+def stop_synth(hwnd, message):
+    snapshot(hwnd, "synth_stopped")
+    sys.exit(f"{message}，停止。請檢查 debug/synth_stopped.png。")
+
+
 def choose_keyword(hwnd, keyword):
-    gray = grab(hwnd)[0]
-    slot = find(gray, "share/mirror/shop/fuse_to_select_keyword_assets.png", 0.9)
-    if not slot:
-        snapshot(hwnd, "synth_stopped")
-        sys.exit("找不到中間的關鍵詞格，停止。請檢查 debug/synth_stopped.png。")
-    click(hwnd, slot)
-    pause(0.3)
-    park(hwnd)
-    gray = fuse_kind(hwnd, "keyword")[0]
-    icon = fuse.keyword_point(gray, keyword)
+    # 剛打開合成畫面時，遊戲會自己跳出關鍵詞視窗（12/23 實測）；沒跳才點中間那格
+    for _ in range(4):
+        gray, color = fuse_kind(hwnd, ("main", "keyword"))
+        if fuse.kind(gray, color) == "keyword":
+            break
+        slot = find(gray, "share/mirror/shop/fuse_to_select_keyword_assets.png", 0.9)
+        if slot:
+            tap(hwnd, slot)
+        pause(1)
+    else:
+        stop_synth(hwnd, "打不開關鍵詞視窗")
+    pause(0.5)
+    icon = fuse.keyword_point(grab(hwnd)[0], keyword)
     if not icon:
-        snapshot(hwnd, "synth_stopped")
-        sys.exit(f"關鍵詞視窗裡找不到「{keyword}」，停止。請檢查 debug/synth_stopped.png。")
+        stop_synth(hwnd, f"關鍵詞視窗裡找不到「{keyword}」")
     print(f"  選關鍵詞：{keyword}")
-    click(hwnd, icon)
-    pause(0.3)
-    park(hwnd)
+    tap(hwnd, icon)
     pause(0.3)
     fuse_press(hwnd, (950, 800, 1420, 900), "關鍵詞确认")
     fuse_kind(hwnd, "main")
     pause(0.5)
 
 
+def scroll_gifts(hwnd, notches):
+    control.require_ready(hwnd)
+    control.move_to(hwnd, 1305, 540)
+    pause(0.1)
+    control.wheel(hwnd, notches)
+    pause(0.1)
+    park(hwnd)  # 游標停在飾品上會跳說明，蓋住清單
+    pause(0.4)
+
+
+def scan_gifts(hwnd):
+    """把飾品清單從頭捲到底，回傳 fuse.GiftList。"""
+    gifts, last, same = fuse.GiftList(), None, 0
+    scroll_gifts(hwnd, 30)
+    for _ in range(40):
+        y = gifts.add(snapshot(hwnd, "synth_list"))
+        if y is None:
+            stop_synth(hwnd, "捲動後接不上原本的飾品清單")
+        same = same + 1 if last is not None and abs(y - last) < 4 else 0
+        if same >= 2:
+            return gifts
+        last = y
+        scroll_gifts(hwnd, -1)
+    stop_synth(hwnd, "飾品清單捲不到底")
+
+
+def click_gift(hwnd, gifts, spot):
+    for _ in range(40):
+        y = gifts.locate(grab(hwnd)[1])
+        if y is None:
+            stop_synth(hwnd, "對不上飾品清單的位置")
+        where = gifts.on_screen(spot, y)
+        if isinstance(where, tuple):
+            tap(hwnd, where)
+            pause(0.3)
+            return
+        scroll_gifts(hwnd, where)
+    stop_synth(hwnd, "捲不到要放的飾品")
+
+
+def make_wish(hwnd):
+    """勾「祈愿」（5 星芒）。點了會跳確認視窗；勾完要看到格子變了才算。"""
+    box = fuse.wish_box(grab(hwnd)[0])
+    if not box:
+        if fuse.kind(*grab(hwnd)) != "main":
+            stop_synth(hwnd, "要勾「祈愿」時不在合成畫面")
+        print("  「祈愿」已經勾著")
+        return
+    tap(hwnd, box)
+    pause(0.8)
+    snapshot(hwnd, "synth_wish")
+    area = (950, 620, 1420, 780)  # 确认按鈕比合成畫面的「合成」高，不會混淆
+    gray = grab(hwnd)[0]
+    if find(gray[area[1]:area[3], area[0]:area[2]], fuse.CONFIRM, 0.8):
+        fuse_press(hwnd, area, "祈愿确认", 0.8)
+    if not wait_screen(hwnd, lambda g, c: fuse.kind(g, c) == "main" and not fuse.wish_box(g), 5):
+        stop_synth(hwnd, "點了「祈愿」但沒看到勾選")
+    print("  已勾「祈愿」（5 星芒）")
+
+
 def run_synth(hwnd, limit=1):
-    """商店合成。每次只合一件，合完最多 limit 次就停。"""
-    gray, color = fuse_kind(hwnd, ("shop", "main"))
+    """商店合成，最多 limit 次。四件目標都有了回傳 True。"""
+    gray, color = fuse_kind(hwnd, ("shop", "main", "keyword"))
     if fuse.kind(gray, color) == "shop":
-        button = find(gray, "share/mirror/shop/fuse_gift_assets.png", 0.88)
         print("打開合成畫面")
-        click(hwnd, button)
-        pause(0.3)
-        park(hwnd)
-        fuse_kind(hwnd, "main")
-        pause(0.6)
-    for number in range(1, limit + 1):
-        choose_keyword(hwnd, fuse.ANY_KEYWORD)  # 先選一個，清單才會亮起來
-        color = grab(hwnd)[1]
-        action, message, chosen, keyword = fuse.decide(color)
+        tap(hwnd, find(gray, "share/mirror/shop/fuse_gift_assets.png", 0.88))
+        fuse_kind(hwnd, ("main", "keyword"))
+        pause(1)
+    current = fuse.ANY_KEYWORD
+    choose_keyword(hwnd, current)  # 先選一個，清單才會亮起來
+    for number in range(1, limit + 2):
+        gifts = scan_gifts(hwnd)
+        action, message, chosen, keyword = fuse.decide(gifts.gifts)
         print(f"第 {number} 次：{message}")
         if action in ("done", "stop"):
             snapshot(hwnd, "synth_plan")
-            return
-        if keyword != fuse.ANY_KEYWORD:
+            return action == "done"
+        if number > limit:
+            print(f"已合成 {limit} 次，停下。")
+            return False
+        if keyword != current:
             choose_keyword(hwnd, keyword)
-            action, message, chosen, keyword = fuse.decide(grab(hwnd)[1])
-            if action not in fuse.EXPECT:
-                sys.exit("換關鍵詞後重新判斷結果不同，停止。")
-        for center in chosen:
-            click(hwnd, center)
-            pause(0.35)
-        park(hwnd)
+            current = keyword
+        for spot in chosen:
+            click_gift(hwnd, gifts, spot)
         pause(0.5)
-        color = grab(hwnd)[1]
-        tier = fuse.predicted_tier(color)
+        tier = fuse.predicted_tier(grab(hwnd)[1])
         if tier != fuse.EXPECT[action]:
-            snapshot(hwnd, "synth_stopped")
-            sys.exit(f"預期結果讀到 {tier}，應該是 {fuse.EXPECT[action]}，停止。請檢查 debug/synth_stopped.png。")
+            stop_synth(hwnd, f"預期結果讀到 {tier}，應該是 {fuse.EXPECT[action]}")
+        if settings.get("wish_every_fuse"):
+            make_wish(hwnd)
         print(f"  預期結果 {tier}，按合成")
         fuse_press(hwnd, (950, 830, 1420, 920), "合成")
         fuse_kind(hwnd, "confirm")
+        snapshot(hwnd, f"synth_confirm_{number}")
         fuse_press(hwnd, (950, 830, 1420, 920), "確認合成")
-        gray, color = fuse_kind(hwnd, "result", 10)
+        fuse_kind(hwnd, "result", 10)
         pause(0.5)
-        name = fuse.result_name(grab(hwnd)[1])
-        print(f"  獲得：{name or '（讀不到名稱）'}")
+        print(f"  獲得：{fuse.result_name(grab(hwnd)[1]) or '（讀不到名稱）'}")
         fuse_press(hwnd, (700, 740, 1220, 860), "取得結果确认", 0.78)
         fuse_kind(hwnd, "main")
         pause(0.5)
-        hit = [t for t, _, _ in fuse.synth.TARGETS if name and name in t]
-        if action == "iv" and not hit:
-            snapshot(hwnd, "synth_nontarget")
-            print("抽到非目標 4 級（或讀不到名稱），先停下，等你確認 4 級材料的配方。")
+
+
+def close_panel(hwnd):
+    """按「关闭」離開合成或強化畫面，回到商店。"""
+    button = ending.find_text(grab(hwnd)[1], "关闭")
+    if not button:
+        stop_synth(hwnd, "找不到「关闭」")
+    tap(hwnd, button)
+    fuse_kind(hwnd, "shop")
+    pause(0.5)
+
+
+SHOP_FUNDS = (858, 178, 985, 232)  # 商店主畫面的經費
+
+
+def run_sell(hwnd, goal):
+    """賣飾品直到經費有 goal；能賣的賣完還不夠也會回來。四件目標、銳利的針與線、煙斗不賣。"""
+    print(f"經費不夠，賣飾品湊到 {goal}")
+    tap(hwnd, find(grab(hwnd)[0], sell.OPEN, 0.88))
+    if not wait_screen(hwnd, lambda g, c: sell.is_open(c), 8):
+        stop_synth(hwnd, "打不開賣飾品的畫面")
+    pause(0.5)
+    scroll_gifts(hwnd, 30)
+    previous, same = None, 0
+    for _ in range(80):
+        gray, color = grab(hwnd)
+        funds = sell.funds(color)
+        if funds is None:
+            stop_synth(hwnd, "賣飾品畫面讀不到經費")
+        if funds >= goal:
+            break
+        gifts = sell.sellable(color)
+        if gifts:
+            sell_one(hwnd, funds, *gifts[0])
+            previous, same = None, 0
+            continue
+        view = gray[330:740, 950:1640]
+        same = same + 1 if previous is not None and cv2.absdiff(view, previous).mean() < 1 else 0
+        if same >= 2:
+            break  # 捲到底了，沒有能賣的
+        previous = view
+        scroll_gifts(hwnd, -1)
+    print(f"賣完，現有經費 {funds}")
+    close_panel(hwnd)
+
+
+def sell_one(hwnd, funds, tier, point):
+    tap(hwnd, point)
+    pause(0.5)
+    gray, color = grab(hwnd)
+    name = fuse.text(color, sell.PLATE)
+    if sell.keep(name):  # 圖示和名稱都要確認不是要留的
+        stop_synth(hwnd, f"選到的飾品名稱讀到「{name}」，不能確定可以賣")
+    button = sell.button(gray)
+    if not button:
+        stop_synth(hwnd, "找不到「售卖」按鈕")
+    print(f"  賣掉 {tier} 級「{name}」")
+    snapshot(hwnd, "sell_selected")
+    tap(hwnd, button)
+    pause(0.8)
+    snapshot(hwnd, "sell_popup")
+    popup = sell.popup(grab(hwnd)[0])
+    if popup:
+        tap(hwnd, popup)
+    shot = wait_screen(hwnd, lambda g, c: sell.is_open(c) and (sell.funds(c) or 0) > funds, 8)
+    if not shot:
+        stop_synth(hwnd, f"按了售卖「{name}」但經費沒有增加")
+    pause(0.3)
+
+
+CRAFT = "合成、強化"
+crafted = False  # 這間店做過合成強化了，可以離開
+
+
+def run_craft(hwnd):
+    """第 4 層商店：四件目標合出來，明镜止水、美感強化到 ++，回到商店。"""
+    global crafted
+    if not run_synth(hwnd, 20):
+        stop_synth(hwnd, "四件目標還沒湊齊，請手動處理")
+    close_panel(hwnd)
+    for sold in (False, True):
+        funds = read_price(grab(hwnd)[1], SHOP_FUNDS)
+        if funds is None:
+            stop_synth(hwnd, "讀不到商店的經費")
+        short = run_enhance(hwnd, len(fuse.synth.TARGETS), funds)
+        close_panel(hwnd)
+        if not short:
+            crafted = True
             return
-    print(f"已合成 {limit} 次，停下。")
+        if not sold:
+            run_sell(hwnd, short * enhance.PLUS_COST)
+    stop_synth(hwnd, f"能賣的都賣了，經費還是不夠強化 {short} 件")
 
 
 def stop_enhance(hwnd, message):
@@ -1461,8 +1665,11 @@ def tap(hwnd, point):
     pause(0.4)
 
 
-def run_enhance(hwnd, limit=1):
-    """商店強化：四件目標直接強化到 ++，最多 limit 件。"""
+def run_enhance(hwnd, limit=1, funds=None):
+    """商店強化：四件目標直接強化到 ++，最多 limit 件。
+
+    給了 funds（現有經費）就先算夠不夠，回傳因為錢不夠而沒強化的件數。"""
+    short = 0
     gray, color = enhance_kind(hwnd, "shop", "list")
     if enhance.kind(gray, color) == "shop":
         print("打開強化畫面")
@@ -1488,6 +1695,10 @@ def run_enhance(hwnd, limit=1):
         if plate.endswith("++"):
             print(f"{name}：已經是 ++")
             continue
+        if funds is not None and funds < enhance.PLUS_COST:
+            print(f"{name}：經費剩 {funds}，不夠 {enhance.PLUS_COST}")
+            short += 1
+            continue
         tap(hwnd, enhance.button(gray, enhance.ENHANCE))
         gray, color = enhance_kind(hwnd, "confirm")
         if not fuse.text(color, enhance.RESULT_PLATE).endswith("++"):
@@ -1510,10 +1721,13 @@ def run_enhance(hwnd, limit=1):
         if not plate.endswith("++"):
             stop_enhance(hwnd, f"按了確認，但名稱讀到「{plate}」，沒看到 ++")
         done += 1
+        if funds is not None:
+            funds -= cost
         if done >= limit:
             print(f"已強化 {done} 件，停下。")
-            return
+            return short
     print(f"四件都看過了，這次強化 {done} 件。")
+    return short
 
 
 def run_give_up(hwnd, asked=False):
@@ -1529,7 +1743,7 @@ def run_give_up(hwnd, asked=False):
 
     pause(1)
     screen, color = grab(hwnd)
-    if not find(screen, "share/mirror/mybus_default_distance.png"):
+    if not find_bus(screen):
         stop("要放棄時不在地圖上")
     if not asked:
         # 放棄不能復原：換一張畫面重新判斷，結論一樣才往下
@@ -1599,16 +1813,17 @@ def run_boss_failed(hwnd):
         sys.exit("【預定停下，不是當掉】已打開戰鬥選單，沒有按「放弃关卡」。想繼續打就按「继续游戏」；"
                  "要放棄就按「放弃关卡」，回到地圖後執行 --give-up --live。")
     tap(hwnd, button)
-    if not wait_screen(hwnd, lambda g, c: find(g, "share/mirror/mybus_default_distance.png"), 60):
+    if not wait_screen(hwnd, lambda g, c: find_bus(g), 60):
         stop("放棄關卡後沒有回到地圖")
     run_give_up(hwnd, asked=True)
 
 
 def new_run():
     """重新開局前把上一局留下的狀態歸零。"""
-    global node_clicks, map_drags, buying, refreshes, leaving, boss_retries
+    global node_clicks, map_drags, buying, refreshes, leaving, boss_retries, crafted
     node_clicks = map_drags = refreshes = boss_retries = 0
-    buying = leaving = False
+    buying = leaving = crafted = False
+    seen_rows.update(上=None, 下=None)
     deselected.clear()
     ending.reset()
 
@@ -1724,7 +1939,7 @@ def main():
         gray, color = grab(hwnd)
         print("畫面：", fuse.kind(gray, color))
         if fuse.kind(gray, color) == "main":
-            print(fuse.decide(color)[:2], fuse.predicted_tier(color))
+            print(fuse.decide(fuse.visible_gifts(color))[:2], fuse.predicted_tier(color), "（只看目前這一頁）")
         return
     if args.opening:
         return run_opening(hwnd, args.live, args.once, args.edit_team, args.swap_team, args.swap_limit)
@@ -1767,6 +1982,10 @@ def main():
                 run_observe(hwnd)
                 last = None
                 continue
+            if actions[0][0] == CRAFT:
+                run_craft(hwnd)
+                last = None
+                continue
             if actions[0][0] == GIVE_UP:
                 run_give_up(hwnd)
                 last = None
@@ -1785,7 +2004,7 @@ def main():
                     run_battle(hwnd, actions[0][1])
                 last = None
                 continue
-            global map_drags, node_clicks, boss_retries
+            global map_drags, node_clicks, boss_retries, refreshes
             if title == "地圖":
                 boss_retries = 0  # 每場戰鬥各自計數
                 node_clicks += actions[0][0] != "拉地圖"
@@ -1794,6 +2013,9 @@ def main():
                     sys.exit("節點點了好幾次都沒打開，停止。")
             elif title:
                 map_drags = node_clicks = 0
+                seen_rows.update(上=None, 下=None)
+            if actions[0][0].startswith("刷新（"):
+                snapshot(hwnd, f"shop_refresh_{current_floor()}_{refreshes + 1}")  # 查有沒有漏買
             before = thumbnail(hwnd)
             for label, point in actions:
                 if label == "拉地圖":
@@ -1809,7 +2031,6 @@ def main():
                         click(hwnd, point)
                         pause(0.2)
                 if label.startswith("刷新"):
-                    global refreshes
                     refreshes += 1
                 if label != actions[-1][0]:
                     pause(0.35)
