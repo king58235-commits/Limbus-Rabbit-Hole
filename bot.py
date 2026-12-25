@@ -949,18 +949,24 @@ def overclock_card(color, threshold=0.8):
     return (x + x0 - 150, y + y0 - 25) if score >= threshold else None
 
 
-def other_skill_lit(color):
-    """超頻卡上方有亮起來的技能＝P 選到的是一般技能。
+def other_skill_glow(color):
+    """超頻卡上方亮起來的比例，找不到超頻卡回傳 None。
 
     只看卡片上方 112~150 像素：再低會碰到火焰和「共鸣」緞帶（12/25 第 3 層王第 2 回合誤判過）。
     實測：選到一般技能 0.17，選到 EGO 全是 0。"""
     card = overclock_card(color)
     if not card:
-        return True
+        return None
     x, y = card
     hsv = cv2.cvtColor(color[y - 150:y - 112, x - 45:x + 45], cv2.COLOR_BGR2HSV)
     bright = (hsv[..., 1].astype(int) > 120) & (hsv[..., 2].astype(int) > 170)
-    return bool(bright.mean() > 0.05)
+    return float(bright.mean())
+
+
+def other_skill_lit(color):
+    """超頻卡上方有亮起來的技能＝P 選到的是一般技能。找不到超頻卡也算。"""
+    glow = other_skill_glow(color)
+    return glow is None or glow > 0.05
 
 
 def focused_ego_selected(screen, color):
@@ -1474,15 +1480,48 @@ def hollow_unusable(hwnd):
     finish_turn(hwnd, damage=True)
 
 
-def second_p(hwnd):
-    """非集中戰：第一次 P 是「勝率」，沒選到空洞就再按一次變成「傷害」（使用者 12/25 實測選得到 EGO）。
+def p_chose_ego(hwnd):
+    """第一次 P 有沒有選到 EGO。集中戰超頻動畫常蓋住「EGO」字樣，改看上方有沒有亮起一般技能。
 
-    集中戰看不到左齒輪，不按第二次，免得換掉已經選好的招。"""
-    if not find(grab(hwnd)[0], "share/battle/gear_left.png"):
-        return False
-    print("  第一次 P 沒選到空洞，再按一次 P（傷害）")
-    press(hwnd, 0x50)
-    return wait_ego(hwnd, "battle_3_after_p2", 5)
+    選到 EGO 時實測都是 0，所以只要有一點亮就當成沒選到：多按一次 P 也打得出 EGO。"""
+    for _ in range(8):  # 火焰動畫有時會蓋住卡片，多看幾次
+        color = snapshot(hwnd, "battle_3_after_p")
+        if ego_ready(color):
+            return True
+        if find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/gear_left.png"):
+            return False
+        glow = other_skill_glow(color)
+        if glow is not None and start_lit(color):
+            return glow < 0.01
+        pause(0.25)
+    return False
+
+
+def press_damage(hwnd):
+    """再按 P，直到「伤害」亮起來。已經亮著就不按，免得取消選招。"""
+    for _ in range(3):
+        if damage_lit(snapshot(hwnd, "battle_3_after_p2")):
+            return True
+        press(hwnd, 0x50)
+        for _ in range(4):
+            pause(0.35)
+            if damage_lit(snapshot(hwnd, "battle_3_after_p2")):
+                return True
+    return False
+
+
+def second_p(hwnd):
+    """第 1~3 層：第一次 P 是「勝率」，沒選到 EGO 就一律再按一次變成「傷害」（使用者 12/26，不分集中戰）。"""
+    if p_chose_ego(hwnd):
+        return True
+    print("  第一次 P 沒選到 EGO，再按一次 P（傷害）")
+    press_damage(hwnd)
+    for _ in range(5):
+        color = snapshot(hwnd, "battle_3_after_p2")
+        if ego_ready(color) or focused_ego_selected(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), color):
+            return True
+        pause(0.35)
+    return False
 
 
 def wait_ego(hwnd, name, tries=3):
@@ -1547,7 +1586,7 @@ def damage_lit(color):
 def finish_turn(hwnd, damage=False):
     """按 P、START 亮了就按 Enter。理智 -45 時上下都是 EGO，按一次就會選到。
 
-    damage：空洞不能用、只能用一般技能時，非集中戰再按一次 P 變成「傷害」（使用者 12/26）。"""
+    damage：空洞不能用、只能用一般技能時，再按一次 P 變成「傷害」（使用者 12/26，不分集中戰）。"""
     press(hwnd, 0x50)  # P
     for _ in range(6):
         pause(0.35)
@@ -1556,19 +1595,12 @@ def finish_turn(hwnd, damage=False):
             break
     else:
         sys.exit("按 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
-    left_gear = find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/gear_left.png")
-    if damage and left_gear and not ego_ready(color) and not damage_lit(color):
+    if damage and not ego_ready(color):
         print("  沒選到 EGO，再按一次 P（傷害）")
-        press(hwnd, 0x50)
-        for _ in range(6):
-            pause(0.35)
-            color = snapshot(hwnd, "battle_3_after_p2")
-            if start_lit(color) and damage_lit(color):
-                break
-        else:
-            if not start_lit(color):
-                sys.exit("再按一次 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
+        if not press_damage(hwnd):
             print("  沒看到「傷害」亮起，照目前的選招打")
+        if not start_lit(snapshot(hwnd, "battle_3_after_p2")):
+            sys.exit("再按一次 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
     start_turn(hwnd)
 
 

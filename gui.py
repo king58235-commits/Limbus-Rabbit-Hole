@@ -20,7 +20,7 @@ import settings
 import status
 from paths import DATA, FROZEN
 
-VERSION = "v1.2"
+VERSION = "v1.3"
 WIDTH, HEIGHT = 1140, 780
 BACK, PANEL, WELL = "#0d0f13", "#1e150c", "#120c07"
 CREAM, DIM = "#eacca8", "#b39a7d"
