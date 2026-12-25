@@ -6,8 +6,11 @@
 - 材料不夠：優先用 3 件 2 級合成 3 級，關鍵詞隨便；1 級可以當材料
 - 「銳利的針與線」「煙斗」不能當材料
 - 抽到非目標 4 級：留著，用其他材料繼續合（使用者 12/23 示範）
-- 每次合成都勾「祈愿」（5 星芒），可在 settings.json 關掉（使用者 12/23）
+- 每次合成 4 級都勾「祈愿」（5 星芒），可在 settings.json 關掉（使用者 12/23）；合 3、2 級不勾（使用者 12/25）
+- 往下合也湊不出 4 級時，不把 2 級、1 級白白合掉
 """
+import unicodedata
+
 import cv2
 import numpy as np
 
@@ -97,6 +100,8 @@ class GiftList:
         self.gifts.sort(key=lambda gift: (round(gift[2][1] / 40), gift[2][0]))
         return y
 
+    y = 0  # 清單目前捲到哪（長圖上的 y）；說明框蓋住清單時就靠它
+
     def on_screen(self, spot, y):
         """長圖上的位置換成畫面座標；看不完整時回傳要捲的方向（1 往上、-1 往下）。"""
         cy = spot[1] - y + self.Y0
@@ -120,11 +125,88 @@ def decide(gifts):
     name, keyword = missing[0]
     if have[3] >= 2 and have[2] >= 1:
         return "iv", f"缺 {name}，用 2 件 III + 1 件 II。{info}", materials[3][:2] + materials[2][:1], keyword
+    if not plan_all(have, 1)[0]:
+        return "stop", f"缺 {name}，材料全部往上合也湊不出 4 級，停下。{info}", [], None
     if have[2] >= 3:
         return "make3", f"缺 {name}，材料不夠，先用 3 件 II 合成 III。{info}", materials[2][:3], ANY_KEYWORD
     if have[1] >= 3:
         return "make2", f"缺 {name}，材料不夠，用 3 件 I 合成 II。{info}", materials[1][:3], ANY_KEYWORD
     return "stop", f"缺 {name}，材料不夠（II 少於 3、I 少於 3），停下。{info}", [], None
+
+
+def tooltip(color):
+    """點飾品後跳出的「E.G.O GIFT」紅底說明框還在不在（有 16548 點，沒有最多 401）。"""
+    area = color[380:760, 950:1720].astype(int)
+    return int(((area[..., 2] > 120) & (area[..., 1] < 25) & (area[..., 0] < 25)).sum()) > 5000
+
+
+SLOTS = [(758, 528), (550, 320), (342, 528)]  # 左邊轉盤的三個材料格
+
+
+def filled(gray):
+    """已經放了幾件材料。空格全黑（0.5），放了最暗也有 35。"""
+    return sum(gray[y - 38:y + 38, x - 38:x + 38].mean() > 10 for x, y in SLOTS)
+
+
+def plan_all(have, missing):
+    """照 decide 的規則一路合下去，回傳 (合得出幾件 4 級, 剩下的材料)。have 是 {等級: 件數}。"""
+    have, made = dict(have), 0
+    while made < missing:
+        if have[3] >= 2 and have[2] >= 1:
+            have[3] -= 2
+            have[2] -= 1
+            made += 1
+        elif have[2] >= 3:
+            have[2] -= 3
+            have[3] += 1
+        elif have[1] >= 3:
+            have[1] -= 3
+            have[2] += 1
+        else:
+            break
+    return made, have
+
+
+SELL_VALUE = {3: 100, 2: 100, 1: 70}  # 保守估計；實測 3、2 級約 130，1 級 80
+
+
+def count(gifts):
+    """清單 → (可用材料 {等級: 件數}, 還缺幾件目標)。"""
+    owned = {name for _, name, _ in gifts if name and name != "protected"}
+    have = {t: sum(1 for tier, name, _ in gifts if tier == t and not name) for t in (1, 2, 3)}
+    return have, len(synth.TARGETS) - len(owned)
+
+
+def value(left):
+    return sum(SELL_VALUE[t] * n for t, n in left.items())
+
+
+def gap(have, missing):
+    """要合齊還差多少：(幾件 3 級, 幾件 2 級, 合完剩下的材料大約能賣多少)。"""
+    for total in range(20):
+        for two in range(total + 1):
+            made, left = plan_all({**have, 3: have[3] + total - two, 2: have[2] + two}, missing)
+            if made == missing:
+                return total - two, two, value(left)
+    return 20, 0, 0
+
+
+def buy_plan(have, missing, goods, money, keep):
+    """只買這一頁就能合齊時，回傳最便宜的買法（goods 的子集合）；不行回傳 None。
+
+    goods 是 [(等級, 價格, 位置)]。keep 是強化要留的錢，不足的可以靠賣剩下的材料補。"""
+    shelf = {t: sorted((g for g in goods if g[0] == t), key=lambda g: g[1]) for t in (1, 2, 3)}
+    best = None
+    for three in range(len(shelf[3]) + 1):
+        for two in range(len(shelf[2]) + 1):
+            for one in range(len(shelf[1]) + 1):
+                made, left = plan_all({3: have[3] + three, 2: have[2] + two, 1: have[1] + one}, missing)
+                chosen = shelf[3][:three] + shelf[2][:two] + shelf[1][:one]
+                cost = sum(g[1] for g in chosen)
+                if (made == missing and cost <= money and money - cost + value(left) >= keep
+                        and (best is None or cost < best[0])):
+                    best = cost, chosen
+    return best and best[1]
 
 
 def wish_box(gray):
@@ -137,11 +219,13 @@ def wish_box(gray):
 def predicted_tier(color):
     """預期結果那列最前面的等級，I/II/III/IV；讀不到回傳 None。"""
     words = read(color[PRED_BOX[1]:PRED_BOX[3], PRED_BOX[0]:PRED_BOX[2]]).txts or ()
-    if not words:
-        return None
-    first = words[0].replace(" ", "").upper().replace("L", "I").replace("1", "I")
-    if first in ("I", "II", "III", "IV"):
-        return first
+    for word in words:  # 順序不一定，也會讀成「Ⅲ」這種符號，甚至「ⅢI」
+        tier = unicodedata.normalize("NFKC", word).replace(" ", "").upper()
+        tier = tier.replace("L", "I").replace("1", "I").replace("|", "I")
+        if tier in ("I", "II", "III", "IV"):
+            return tier
+        if len(tier) > 3 and set(tier) == {"I"}:
+            return "III"
     return None
 
 

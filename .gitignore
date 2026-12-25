@@ -3,6 +3,7 @@ debug/
 capture.png
 synth_plan.png
 floor.txt
+map.json
 settings.json
 backup_*/
 # 本機存的攻略網頁，是別人的內容，不上傳

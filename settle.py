@@ -122,9 +122,11 @@ def step(gray, color):
         if last_exp != FULL_EXP:
             sys.exit("領取確認視窗不是由這次判斷打開的，請手動處理。")
         return "領取確認", [("確認領取", confirm)] if confirm else None
-    if _where(items, "是否放弃"):
-        # 使用者 12/23 放棄那次沒拍到這種視窗；萬一出現先停下
-        sys.exit("【預定停下，不是當掉】已停在放棄獎勵的確認視窗，請核對後手動按确认。")
+    if _where(items, "不领取奖励"):  # 「要在不领取奖励的情况下结束探索吗？」（12/25 實機看到）
+        # 只有這次自己讀到經驗低於 30、按了放棄獎勵才往下；不然可能是別的情況
+        if last_exp is None or last_exp >= FULL_EXP:
+            sys.exit("放棄獎勵的確認視窗不是由這次判斷打開的，請手動處理。")
+        return "放棄獎勵確認", [("確認不領獎勵", confirm)] if confirm else None
     if _where(items, "放弃奖励"):
         return "探索結束獎勵", _reward(items)
     if _where(items, "获得奖励") or _where(items, "通行证等级提升"):

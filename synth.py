@@ -49,9 +49,30 @@ def find_slots(color, column_x=COLUMN_X, column_step=COLUMN_STEP, top=LIST_AREA[
         part = mask[y:y + h, x:x + w] & (labels[y:y + h, x:x + w] == index)
         upper, lower = _runs(part[3]), _runs(part[-4])
         tier = 4 if upper == 3 and lower == 2 else lower
+        if h > 31:  # 徽章高 30；更高就是黏到圖案裡的黃色（電路板的閃電），只看上半段
+            rows = [_runs(row) for row in part[:18]]
+            usual = max(set(rows), key=rows.count)
+            tier = usual if usual in (1, 2) else tier
         if 1 <= tier <= 4:
             slots.append((tier, (int(x + x0 + 50), int(y + y0 + 50))))
     return sorted(slots, key=lambda s: (round(s[1][1] / 40), s[1][0]))
+
+
+def shop_tier(corner):
+    """商店格子左上角的等級標記（比清單的小），沒有或變暗（買過、買不起）回傳 None。"""
+    blue, green, red = (corner[..., i].astype(int) for i in range(3))
+    mask = ((red > 200) & (green > 130) & (green < 225) & (blue < 70)).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, np.ones((1, 7), np.uint8)))
+    for index in range(1, count):
+        x, y, w, h, _ = stats[index]
+        if h < 14 or x >= 24 or y >= 24:
+            continue
+        part = mask[y:y + h, x:x + w] & (labels[y:y + h, x:x + w] == index)
+        rows = [_runs(row) for row in part[:23]]
+        top, bottom = (max(set(half), key=half.count) for half in (rows[1:9], rows[-9:-1]))
+        tier = 4 if (top, bottom) == (3, 2) else top
+        return tier if 1 <= tier <= 4 else None
+    return None
 
 
 def slot_has(gray, center, name, threshold=0.8):

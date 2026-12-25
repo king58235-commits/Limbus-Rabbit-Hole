@@ -9,9 +9,9 @@ import cv2
 @lru_cache(maxsize=1)
 def engine():
     from rapidocr import RapidOCR
-    logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)  # 「沒讀到字」的警告很多，不印
     # 偵測尺寸維持預設：限制長邊雖然快約 0.5 秒，但實際漏讀過卡片名稱
-    return RapidOCR(params={"Global.log_level": "warning"})
+    return RapidOCR(params={"Global.log_level": "error"})
 
 
 def read(image):
