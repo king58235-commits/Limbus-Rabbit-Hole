@@ -1471,7 +1471,7 @@ def hollow_unusable(hwnd):
         pause(0.5)
     if ego_list_open(grab(hwnd)[0]):
         sys.exit("EGO 清單關不掉，請手動關閉。畫面在 debug 資料夾。")
-    finish_turn(hwnd)
+    finish_turn(hwnd, damage=True)
 
 
 def second_p(hwnd):
@@ -1531,15 +1531,44 @@ def start_turn(hwnd):
     pause(2.0)
 
 
-def finish_turn(hwnd):
-    """理智 -45 自動侵蝕時用：按 P 就會選到 EGO，START 亮了直接按 Enter。"""
+def damage_lit(color):
+    """右側「伤害」按鈕亮著。紅底比例：亮著 0.26 以上，沒亮 0。
+
+    範本認到的是沒亮的那一排，只拿它的左右位置；兩排的高度固定。"""
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    found = find(gray, "share/battle/win_rate_assets.png")
+    if not found:
+        return False
+    x = int(found[0])
+    area = color[858:898, x - 30:x + 60].astype(int)
+    return bool(((area[..., 2] > 150) & (area[..., 1] < 90)).mean() > 0.12)
+
+
+def finish_turn(hwnd, damage=False):
+    """按 P、START 亮了就按 Enter。理智 -45 時上下都是 EGO，按一次就會選到。
+
+    damage：空洞不能用、只能用一般技能時，非集中戰再按一次 P 變成「傷害」（使用者 12/26）。"""
     press(hwnd, 0x50)  # P
     for _ in range(6):
         pause(0.35)
-        if start_lit(snapshot(hwnd, "battle_3_after_p")):
+        color = snapshot(hwnd, "battle_3_after_p")
+        if start_lit(color):
             break
     else:
         sys.exit("按 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
+    left_gear = find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/gear_left.png")
+    if damage and left_gear and not ego_ready(color) and not damage_lit(color):
+        print("  沒選到 EGO，再按一次 P（傷害）")
+        press(hwnd, 0x50)
+        for _ in range(6):
+            pause(0.35)
+            color = snapshot(hwnd, "battle_3_after_p2")
+            if start_lit(color) and damage_lit(color):
+                break
+        else:
+            if not start_lit(color):
+                sys.exit("再按一次 P 之後 START 沒亮，請手動選。畫面在 debug 資料夾。")
+            print("  沒看到「傷害」亮起，照目前的選招打")
     start_turn(hwnd)
 
 

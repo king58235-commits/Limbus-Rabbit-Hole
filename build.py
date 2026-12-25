@@ -9,7 +9,7 @@ ROOT = Path(__file__).parent
 NAME = "兔子洞"
 # 用不到又很大的檔案：影片解碼、軟體 OpenGL、Qt 翻譯
 UNUSED = ("opencv_videoio_ffmpeg*.dll", "opengl32sw.dll", "PySide6/translations")
-KEEP = ("settings.json", "floor.txt", "map.json")  # 重新打包時保留自己的設定，壓縮檔裡不放
+KEEP = ("settings.json", "floor.txt", "map.json", "紀錄.txt")  # 重新打包時保留自己的設定和紀錄，壓縮檔裡不放
 EXCLUDE = ("PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtPdf", "PySide6.QtSvg", "tkinter",
            "matplotlib", "pytest", "PyInstaller")
 
