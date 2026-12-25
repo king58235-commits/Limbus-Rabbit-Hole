@@ -4,15 +4,28 @@ import sys
 import time
 from ctypes import wintypes
 
+import status
 import window_capture as win
 
 user32 = win.user32
 
 
+idle = time.sleep  # 等待時用的函式；bot.py 換成會檢查停止鈕的版本
+
+
 def require_ready(hwnd):
-    # 遊戲不在最前面就不動作，避免點到或打到其他程式
-    if user32.GetForegroundWindow() != hwnd:
-        sys.exit("遊戲視窗不在最前面，停止。")
+    """遊戲不在最前面就不動作，避免點到其他程式；等使用者切回遊戲再繼續。"""
+    if user32.GetForegroundWindow() == hwnd:
+        return
+    print("遊戲不在最前面，暫停中。點一下遊戲視窗就會繼續。")
+    status.send("paused", True)
+    while user32.GetForegroundWindow() != hwnd:
+        if not user32.IsWindow(hwnd):
+            sys.exit("遊戲視窗不見了，停止。")
+        idle(0.3)
+    idle(0.5)
+    print("回到遊戲，繼續")
+    status.send("paused", False)
 
 
 def move_to(hwnd, x, y):

@@ -5,9 +5,10 @@
 同一格、同一條路看過幾次就投幾票，不會被單次認錯影響。
 """
 import json
-from pathlib import Path
 
-FILE = Path(__file__).with_name("map.json")
+from paths import DATA
+
+FILE = DATA / "map.json"
 COLUMN, ROW = 384, 320
 MIDDLE = 1
 CENTERED = ("shop", "boss_battle")  # 一定在中排的格子

@@ -7,13 +7,13 @@
 import re
 import sys
 
+import settings
+import status
 from ocr import read
 from vision import find
 
 FULL_EXP = 30
 MAX_READS = 3
-# 經驗 x30 時自動按「是否领取奖励」的确认（12/23 實機核對過，使用者同意）；False 會停下
-AUTO_CONFIRM = True
 
 C = "share/mirror/claim_reward/"
 failures = 0       # 連續幾次讀不到經驗
@@ -31,6 +31,11 @@ def reset():
 def button(color, label):
     """畫面上完全符合 label 的按鈕文字位置。"""
     return _where(_items(color), label, exact=True)
+
+
+def words(color):
+    """整個畫面的文字 [(文字, 位置)]。"""
+    return _items(color)
 
 
 def give_up_confirm(color):
@@ -80,6 +85,8 @@ def _reward(items):
         return None  # 再讀一次確認
     print(f"  通行證經驗 {exp}，總進度 {'？' if progress is None else progress}%")
     if exp == FULL_EXP:
+        if not settings.get("auto_claim"):
+            raise status.Finished("這輪跑完了，停在領獎畫面")
         button = _where(items, "领取", exact=True)
         return [("完整跑完，領取獎勵", button)] if button else None
     if progress == 100:
@@ -112,8 +119,6 @@ def step(gray, color):
         return None
     confirm = _where(items, "确认")
     if _where(items, "是否领取奖励"):
-        if not AUTO_CONFIRM:
-            sys.exit("【預定停下，不是當掉】已停在「是否领取奖励」，請核對後手動按确认，再重跑一次收尾。")
         if last_exp != FULL_EXP:
             sys.exit("領取確認視窗不是由這次判斷打開的，請手動處理。")
         return "領取確認", [("確認領取", confirm)] if confirm else None

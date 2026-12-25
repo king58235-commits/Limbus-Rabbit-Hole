@@ -1,11 +1,11 @@
 """範本載入與比對。"""
 from functools import lru_cache
-from pathlib import Path
 
 import cv2
 import numpy as np
 
-ROOT = Path(__file__).parent
+from paths import ROOT
+
 IMAGES = ROOT / "assets" / "images" / "default"
 SCALE = 0.75  # AALC 範本以 1440p 為基準，遊戲視窗固定 1080p
 

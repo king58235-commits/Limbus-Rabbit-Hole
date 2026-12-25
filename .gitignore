@@ -4,6 +4,11 @@ capture.png
 synth_plan.png
 floor.txt
 map.json
+running.lock
+紀錄.txt
+停止紀錄/
+build/
+dist/
 settings.json
 backup_*/
 # 本機存的攻略網頁，是別人的內容，不上傳

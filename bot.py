@@ -10,7 +10,6 @@ import ctypes
 import re
 import sys
 import time
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -27,10 +26,12 @@ import opening
 import sell
 import settings
 import settle as ending
+import status
 import synth
 import team_swap
 import window_capture as win
 from floor_reward import best_card, read_cards, is_selected
+from paths import DATA, ROOT
 from ocr import read, read_line, find_ego_card, read_negative_sanity, read_price
 from vision import find, find_all, load_gray, match, template
 
@@ -203,8 +204,6 @@ def drag_map(hwnd, delta):
 
 
 GIVE_UP = "放棄這一局"
-# 自動判斷要放棄時直接按确认。False 會停在確認視窗（12/25 放棄到重新開局整段實機跑通後打開）
-AUTO_GIVE_UP = True
 
 
 ROW_NAMES = "上中下"
@@ -356,7 +355,12 @@ leaving = False  # 按過「離開」，下一個確認框才可以按
 
 
 # 記住目前樓層，程式重開也還在
-FLOOR_FILE = Path(__file__).with_name("floor.txt")
+FLOOR_FILE = DATA / "floor.txt"
+
+
+def set_floor(floor):
+    FLOOR_FILE.write_text(str(floor))
+    status.send("floor", floor)
 
 
 def current_floor():
@@ -369,6 +373,7 @@ def current_floor():
 def shop(screen, color):
     """有 4 級、3 級飾品就買；沒有就刷新，刷新太貴就離開。"""
     global buying, refreshes, leaving
+    status.send("money", read_price(color, SHOP_FUNDS))
     if abandon:
         leaving = True
         return [("離開商店", find(screen, "zh_cn/mirror/shop/leave_assets.png"))]
@@ -536,12 +541,12 @@ def team_screen(screen, color):
 HOLD_SECONDS = 1.2          # 長按多久
 PORTRAIT = (908, 995)       # 單人出戰時浮士德頭像的位置
 SANITY_BOX = (915, 1022, 957, 1054)  # 頭像右下的理智值
-DEBUG_DIR = Path(__file__).with_name("debug")
+DEBUG_DIR = DATA / "debug"
 TURN_BOX = (75, 88, 145, 132)   # 左上角回合數
 WARNING_MARK = (742, 455, 1165, 522)  # 放棄獎勵提示框的文字
 WARNING_CANCEL = (803, 700)
 EGO_LIST_MARK = (440, 832, 562, 862)  # EGO 清單左下的「抗性信息」
-TEMPLATE_DIR = Path(__file__).with_name("templates")  # 自己從遊戲畫面裁的範本
+TEMPLATE_DIR = ROOT / "templates"  # 自己從遊戲畫面裁的範本
 EGO_MARKS = {"ego_label": (893, 784, 924, 801), "start_sign": (1006, 744, 1066, 767),
              "ego_label_normal": (897, 810, 920, 825),
              "overclock": (864, 888, 954, 908)}
@@ -558,7 +563,6 @@ def tell_once(message):
 
 
 BOSS_FAILED = "頭目兩回合沒打死"
-BOSS_RETRIES = 3   # 使用者 12/23：最多重試 3 次，含第一次共打 4 輪，還沒過就放棄
 boss_retries = 0   # 目前這場戰鬥重試了幾次
 turn_misreads = 0  # 連續幾次「讀到第 3 回合、再讀卻不是」
 
@@ -662,7 +666,7 @@ def theme_pack_screen(screen, color):
     floor, packs, refreshes = theme_pack.read_screen(color)
     if floor is None:
         return None
-    FLOOR_FILE.write_text(str(floor))
+    set_floor(floor)
     floor_map.forget()  # 新的一層，地圖重新記
     print(f"  第 {floor} 層，卡包：{'、'.join(name for name, _ in packs)}，可刷新 {'？' if refreshes is None else refreshes} 次")
     normal = find(screen, "share/mirror/theme_pack/normal_assets.png")
@@ -862,15 +866,18 @@ def grab(hwnd):
 
 
 def stop_requested():
-    return bool(win.user32.GetAsyncKeyState(STOP_KEY) & 0x8001)
+    return status.stop_now or bool(win.user32.GetAsyncKeyState(STOP_KEY) & 0x8001)
 
 
 def pause(seconds):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if stop_requested():
-            sys.exit("收到 F8，停止。")
+            raise status.UserStop("收到停止，已停下")
         time.sleep(0.02)
+
+
+control.idle = pause  # 遊戲不在最前面、暫停等待時也能按停止
 
 
 def press(hwnd, key):
@@ -916,6 +923,8 @@ def drag_down(hwnd, point, distance=450):
 def snapshot(hwnd, name):
     """存下每一步的畫面，方便事後檢查。"""
     color = grab(hwnd)[1]
+    if not settings.get("save_debug"):
+        return color
     DEBUG_DIR.mkdir(exist_ok=True)
     cv2.imencode(".png", color)[1].tofile(DEBUG_DIR / f"{name}.png")
     return color
@@ -1156,12 +1165,20 @@ def boss_row_slots(color):
     def has_digit(x, y):
         area = yellow[int(y + 0.24 * spacing):int(y + 0.64 * spacing),
                       max(int(x - 0.16 * spacing), 0):int(x + 0.16 * spacing)]
-        return area.size > 0 and area.mean() > 0.05
+        return area.size > 0 and area.mean() > 0.06
+
+    # 「2」筆畫細、又被紅線壓到時數字會不夠（12/25 少數一格），所以也認上方的頭／身體圖示
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    parts = [load_gray(TEMPLATE_DIR / f"{name}.png") for name in ("slot_head", "slot_body")]
+
+    def has_part(x, y):
+        area = gray[int(y) - 28:int(y) + 28, max(int(x) - 28, 0):int(x) + 28]
+        return area.shape == (56, 56) and max(match(area, part)[0] for part in parts) >= 0.5  # 有 0.67 以上、沒有 0.29 以下
 
     for side in (-1, 1):
         for _ in range(3):
             x, y = row[0] if side < 0 else row[-1]
-            if not has_digit(x + side * spacing, y):
+            if not (has_digit(x + side * spacing, y) or has_part(x + side * spacing, y)):
                 break
             row = sorted(row + [(x + side * spacing, y)])
     count = max(seen_slots["count"], round((row[-1][0] - row[0][0]) / spacing) + 1)
@@ -1217,6 +1234,33 @@ def enemy_slots(color, strict=True):
     return (int(sx + left * spacing), int(sy + 65 * scale)), int(spacing)
 
 
+def rose_red_slot(color, first, spacing):
+    """第 5 層「玫瑰告示牌」第 2 回合：紅色技能在從左數第幾格（0 開始），沒有就回傳 None。
+
+    12/25 截到的 5 場：指到紅色（上方骷髏＝頭）2143、2731 都贏，指到綠色（肋骨＝身體）
+    1154~1550 都輸，使用者要試指紅色。只有這隻王有這個技能圖，其他王不受影響。"""
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+
+    def outline(image):  # 行動槽會一直閃，亮度不可靠，只比輪廓
+        image = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 1)
+        return cv2.magnitude(cv2.Sobel(image, cv2.CV_32F, 1, 0), cv2.Sobel(image, cv2.CV_32F, 0, 1))
+
+    head = load_gray(TEMPLATE_DIR / "slot_head.png")
+    reds = [outline(load_gray(TEMPLATE_DIR / f"rose_red_{n}.png")) for n in (1, 2, 3)]
+    scores = []  # [(第幾格, 骷髏分數, 紅色技能分數)]
+    for index in range(BOSS_SLOTS):
+        x, y = int(first[0] + index * spacing), int(first[1])
+        badge, skill = gray[max(y - 123, 0):y - 67, x - 28:x + 28], gray[max(y - 36, 0):y + 36, x - 36:x + 36]
+        if badge.shape != (56, 56) or skill.shape != (72, 72):
+            continue
+        scores.append((index, match(badge, head)[0], max(match(outline(skill), red)[0] for red in reds)))
+    # 至少一格確定是紅色技能才算這隻王；箭頭壓住的那格分數會低一點，所以取最左邊時放寬。
+    # 實測骷髏 0.8 以上、肋骨 0.6 以下；紅色技能 0.74 以上（被箭頭壓住 0.55 以上）、有骷髏但不是紅色 0.3 以下
+    if not any(head_score >= 0.7 and red >= 0.64 for _, head_score, red in scores):
+        return None
+    return next(index for index, head_score, red in scores if head_score >= 0.7 and red >= 0.45)
+
+
 def on_enemy_slot(color):
     """游標壓在敵方行動槽上時，畫面上方中間會出現對決判定：
     「单方面攻击」，或可以拼點時的「绝对优势／优势／均势／劣势」。"""
@@ -1229,8 +1273,9 @@ def same_slot(new, old, spacing):
     return old is None or abs(new[0] - old[0]) <= spacing * 0.6
 
 
-def drag_to_enemy_slot(hwnd, card=None):
-    """按住空洞卡拖到對面第一個行動槽。"""
+def drag_to_enemy_slot(hwnd, card=None, rose=False):
+    """按住空洞卡拖到對面第一個行動槽；rose=True 時優先拖到玫瑰告示牌的紅色技能。
+    回傳的一律是第一格的位置。"""
 
     def move(start, end):
         for step in range(1, 16):
@@ -1246,7 +1291,7 @@ def drag_to_enemy_slot(hwnd, card=None):
         boss_row_slots(snapshot(hwnd, "boss_1_slots"))
         print(f"  王有 {seen_slots['count']} 個行動槽")
     at = move(card, card)
-    found, spacing = None, None
+    found, spacing, red = None, None, None
     pause(0.2)
     control.button_down(hwnd)
     try:
@@ -1276,7 +1321,13 @@ def drag_to_enemy_slot(hwnd, card=None):
             if not target:
                 print("  拖曳中找不到行動槽")
                 break  # 找不到就原地放開，由後面的檢查停下
-            print(f"  拖到第一個行動槽 {target}")
+            if rose and red is None:
+                red = rose_red_slot(shot, target, spacing)
+            if red:
+                target = (target[0] + red * spacing, target[1])
+                print(f"  紅色技能在第 {red + 1} 格，拖過去 {target}")
+            else:
+                print(f"  拖到第一個行動槽 {target}")
             at = move(at, target)
         pause(0.4)
     finally:
@@ -1335,7 +1386,7 @@ def run_boss_turn2(hwnd, portrait):
     color = snapshot(hwnd, "boss_1_ego_chosen")
     if not find(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), "share/battle/win_rate_assets.png"):
         sys.exit("點了空洞之後沒回到選招畫面，停止。畫面在 debug 資料夾。")
-    first, spacing = drag_to_enemy_slot(hwnd, cards[0])
+    first, spacing = drag_to_enemy_slot(hwnd, cards[0], rose=current_floor() == 5)
     park(hwnd)
     pause(1.0)
     if not first:
@@ -1393,8 +1444,7 @@ def run_battle(hwnd, portrait):
     start_turn(hwnd)
 
 
-BATTLE_RESTARTS = 1   # 第 1~3 層空洞不能用時，每場最多重試關卡幾次（使用者 12/25）
-battle_restarts = 0
+battle_restarts = 0   # 這場戰鬥因為空洞不能用重試了幾次
 
 
 def ego_usable(color, card):
@@ -1407,9 +1457,10 @@ def hollow_unusable(hwnd):
     """第 1~3 層空洞資源不足：先重試關卡賭爆擊；重試過還是這樣，就用一般技能打（使用者 12/25）。"""
     global battle_restarts
     snapshot(hwnd, "ego_unusable")
-    if battle_restarts < BATTLE_RESTARTS:
+    most = settings.get("battle_restarts")
+    if battle_restarts < most:
         battle_restarts += 1
-        print(f"  空洞資源不足，重試關卡（第 {battle_restarts}/{BATTLE_RESTARTS} 次）")
+        print(f"  空洞資源不足，重試關卡（第 {battle_restarts}/{most} 次）")
         restart_battle(hwnd)
         return
     print("  重試過還是不能用空洞，這回合用一般技能")
@@ -2005,6 +2056,8 @@ def run_craft(hwnd):
         if stock_over and short == expected:  # 放棄不能反悔：重數要跟「上次數的加上買的」一樣才算
             snapshot(hwnd, "abandon_list")
             print(f"  錢、材料都用完了還是湊不齊四件（{have}），打不贏，離開商店後放棄這一局（使用者 12/25）")
+            if settings.get("on_short") == settings.STOP:
+                sys.exit("錢和材料都用完了，還是湊不齊四件目標，停下等你")
             abandon = True
         elif stock_over:
             recounts += 1
@@ -2026,7 +2079,14 @@ def run_craft(hwnd):
     short = run_enhance(hwnd, len(fuse.synth.TARGETS), funds)
     close_panel(hwnd)
     if short:
-        stop_synth(hwnd, f"能賣的都賣了，經費還是不夠強化 {short} 件")
+        print(f"  能賣的都賣了，經費還是不夠強化 {short} 件")
+        choice = settings.get("on_one_plus")
+        if choice == settings.STOP:
+            sys.exit(f"四件都合好了，但經費不夠強化 {short} 件，停下等你")
+        if choice == settings.GIVE_UP:
+            abandon = True
+            return
+        print("  照樣打王")
     crafted = True
 
 
@@ -2154,8 +2214,6 @@ def run_give_up(hwnd, asked=False):
     button = ending.give_up_confirm(color)
     if not button:
         stop("確認視窗的文字不是「要终止迷宫探索吗」")
-    if not (asked or AUTO_GIVE_UP):
-        sys.exit("【預定停下，不是當掉】已停在放棄的確認視窗。要放棄就先按「取消」，再執行 --give-up --live。")
     print("  確認放棄這一局")
     ending.gave_up = True
     tap(hwnd, button)
@@ -2203,17 +2261,15 @@ def run_boss_failed(hwnd):
         return
     turn_misreads = 0
     snapshot(hwnd, "retry_turn3")
-    give_up = boss_retries >= BOSS_RETRIES
+    most = settings.get("boss_retries")
+    give_up = boss_retries >= most
     if not give_up:
         boss_retries += 1
-        print(f"  重試關卡（第 {boss_retries}/{BOSS_RETRIES} 次）")
+        print(f"  重試關卡（第 {boss_retries}/{most} 次）")
         restart_battle(hwnd)
         return
     button = open_battle_menu(hwnd, "放弃关卡")
-    print(f"  共打了 {BOSS_RETRIES + 1} 輪都沒過，放棄這一局")
-    if not AUTO_GIVE_UP:
-        sys.exit("【預定停下，不是當掉】已打開戰鬥選單，沒有按「放弃关卡」。想繼續打就按「继续游戏」；"
-                 "要放棄就按「放弃关卡」，回到地圖後執行 --give-up --live。")
+    print(f"  共打了 {most + 1} 輪都沒過，放棄這一局")
     tap(hwnd, button)
     if not wait_screen(hwnd, lambda g, c: find_bus(g), 60):
         stop_retry(hwnd, "放棄關卡後沒有回到地圖")
@@ -2240,6 +2296,54 @@ def same_step(a, b):
                     for (_, p), (_, q) in zip(acts_a, acts_b)))
 
 
+def resume_run(hwnd, color):
+    """「迷宫进度」視窗：有沒打完的局，按「继续」接著打。不是這個視窗回傳 False。"""
+    items = ending.words(color)
+    point = next((where for text, where in items if text == "继续"), None)
+    if not point or not any("迷宫进度" in text for text, _ in items):
+        return False
+    floor = re.search(r"第(\d)层", "".join(text for text, _ in items))
+    if floor:
+        set_floor(int(floor[1]))
+    print(f"有沒打完的局{f'（第 {floor[1]} 層）' if floor else ''}，按继续接著打")
+    tap(hwnd, point)
+    pause(3)
+    return True
+
+
+# 停在這些視窗時先退回去，從後面的畫面重新判斷。(畫面上要有的字, 要按的按鈕)
+BACK_OUT = [("继续游戏", "继续游戏"), ("是否领取奖励", "取消"), ("不领取奖励", "取消"), ("终止迷宫探索", "取消"),
+            ("是否合成", "取消"), ("进行强化", "取消"), ("售价售卖", "取消"), ("要离开商店吗", "取消"),
+            ("提升合成概率", "取消"), ("请选择一个关键词", "取消"), ("购买E.G.O饰品", "取消"),
+            ("合成E.G.O饰品", "关闭"), ("强化E.G.O饰品", "关闭"), ("售卖E.G.O饰品", "关闭")]
+
+
+def back_out(hwnd):
+    """按開始時，上次可能停在做到一半的視窗：退到腳本接得下去的畫面，並核對目前樓層。"""
+    for _ in range(6):
+        gray, color = grab(hwnd)
+        if find_bus(gray):  # 地圖左上角寫著第幾層，比上次存的可靠
+            floor = re.search(r"第(\d)层", read_line(color, (60, 130, 360, 190)))
+            if floor and int(floor[1]) != current_floor():
+                print(f"目前是第 {floor[1]} 層")
+                set_floor(int(floor[1]))
+        items = ending.words(color)
+        for sign, name in BACK_OUT:
+            point = next((where for text, where in reversed(items) if name in text), None)
+            if point and any(sign in text for text, _ in items):
+                print(f"停在「{sign}」的視窗，先按{name}退回去")
+                tap(hwnd, point)
+                pause(1)
+                break
+        else:
+            if resume_run(hwnd, color):
+                continue
+            return
+
+
+START_PAGES = ("大廳", "駕駛座", "鏡像迷宮")  # 可以開始新一輪的畫面
+
+
 def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
     """開局獨立執行，避免回到大廳後重複開局。"""
     completed = set()
@@ -2252,6 +2356,8 @@ def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
             seen, progress = title, time.monotonic()
         # 載入中認不出畫面，跟主流程一樣多等
         late = time.monotonic() - progress >= (MAX_UNKNOWN if title is None else MAX_IDLE)
+        if title is None and live and time.monotonic() - progress > 3 and resume_run(hwnd, color):
+            return
         if edit_team and title == "鏡牢隊伍":
             print("已到編隊畫面，換好隊員後用 --opening --live 繼續。")
             return
@@ -2269,7 +2375,7 @@ def run_opening(hwnd, live, once, edit_team=False, swap=False, swap_limit=0):
             continue
         if title == "第 1 層 NORMAL":
             if live and not once:
-                FLOOR_FILE.write_text("1")
+                set_floor(1)
             print("已到第 1 層 NORMAL 主題包，開局模式結束。")
             return
         if once or not live:
@@ -2330,6 +2436,7 @@ def main():
     win.resize_client(hwnd, win.WIDTH, win.HEIGHT)
     time.sleep(0.5)
     if args.live:
+        stop_requested()  # 清掉啟動前按過的 F8
         win.user32.SetForegroundWindow(hwnd)
         # Windows 常不讓背景程式搶焦點，搶不到就等使用者自己點遊戲視窗
         print("請讓遊戲視窗在最前面（30 秒內）。按 F8 停止。")
@@ -2364,24 +2471,38 @@ def main():
         run_give_up(hwnd, asked=True)
     rounds = {"完成": 0, "放棄": 0}
     if args.loop:
+        back_out(hwnd)
+        status.send("floor", current_floor())
+    if args.loop and settings.get("keep_awake"):
         # 掛機時不讓螢幕關閉或電腦睡眠，程式結束就恢復
         win.ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)
     last, repeat, idle_since, idle_title = None, 0, None, None
     while True:
         screen, color = grab(hwnd)
         title, actions = recognize(screen, color)
-        if (ending.finished or args.loop) and title is None and opening.next_step(screen, color)[0] == "大廳":
+        if (ending.finished or args.loop) and title is None and opening.next_step(screen, color)[0] in START_PAGES:
             if ending.finished:
                 rounds["放棄" if ending.gave_up else "完成"] += 1
                 print(f"回到大廳。目前完成 {rounds['完成']} 輪、放棄 {rounds['放棄']} 輪。")
+                status.send("rounds", rounds)
+                ran, most = sum(rounds.values()), settings.get("round_limit")
+                if status.stop_after_round:
+                    raise status.Finished("這輪跑完了")
+                if args.loop and not settings.get("auto_next"):
+                    raise status.Finished("這輪跑完了")
+                if args.loop and most and ran >= most:
+                    raise status.Finished(f"跑完 {ran} 輪")
             if not args.live or not (args.loop or ending.gave_up):
                 print("這一輪結束，已回到大廳。")
                 return
-            print("重新開局（含換人）。")
+            print(f"── 第 {sum(rounds.values()) + 1} 輪 {time.strftime('%H:%M')} ──")
+            status.send("round", sum(rounds.values()) + 1)
             new_run()
-            run_opening(hwnd, True, False, swap=True)
+            run_opening(hwnd, True, False, swap=settings.get("swap_team"))
             last, repeat, idle_since, idle_title = None, 0, None, None
             continue
+        if title and title.startswith(("戰鬥勝利", "戰鬥失敗", "探索完成", "探索結束", "領")):
+            status.send("floor", 6)
         state = (title, tuple(label for label, _ in actions or ()))
         if title != idle_title:  # 換了畫面，等待時間重新算
             idle_title, idle_since = title, None
@@ -2404,6 +2525,8 @@ def main():
                 last = None
                 continue
             if actions[0][0] == GIVE_UP:
+                if not abandon and settings.get("on_danger") == settings.STOP:
+                    sys.exit("每條路都避不掉危險節點，停下等你")
                 run_give_up(hwnd, asked=abandon)
                 last = None
                 continue
