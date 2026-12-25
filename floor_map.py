@@ -43,6 +43,7 @@ class FloorMap:
         self.floor, self.bus, self.sure = floor, (0, row), sure
         self.next = None
         self.looks = 0    # 公車擺到位、三排都看得到時看過幾次
+        self.dangers = 0  # 連續幾次判定避不掉危險節點
         self.doubts = 0   # 連續幾次跟眼前的畫面不一樣
         self.nodes = {}   # (欄, 排): {種類: 票數}
         self.roads = {}   # (欄, 排, 下一欄的排): [看到幾次, 看了幾次]
@@ -51,7 +52,7 @@ class FloorMap:
     def save(self):
         FILE.write_text(json.dumps({
             "floor": self.floor, "bus": self.bus, "next": self.next, "sure": self.sure, "looks": self.looks,
-            "doubts": self.doubts,
+            "doubts": self.doubts, "dangers": self.dangers,
             "nodes": [[*key, votes] for key, votes in self.nodes.items()],
             "roads": [[*key, *votes] for key, votes in self.roads.items()]}), encoding="utf8")
 
@@ -63,6 +64,7 @@ class FloorMap:
                 return None
             self = cls(floor, 0, data["sure"])
             self.bus, self.looks, self.doubts = tuple(data["bus"]), data["looks"], data["doubts"]
+            self.dangers = data["dangers"]
             self.next = tuple(data["next"]) if data["next"] else None
             self.nodes = {(c, r): votes for c, r, votes in data["nodes"]}
             self.roads = {(c, r, to): [hit, total] for c, r, to, hit, total in data["roads"]}

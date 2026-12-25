@@ -33,11 +33,6 @@ def button(color, label):
     return _where(_items(color), label, exact=True)
 
 
-def find_text(color, word):
-    """畫面上包含 word 的文字位置。"""
-    return _where(_items(color), word)
-
-
 def give_up_confirm(color):
     """「要终止迷宫探索吗」視窗的「确认」；文字不對回傳 None。"""
     items = _items(color)

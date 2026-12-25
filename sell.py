@@ -9,7 +9,7 @@ import cv2
 import fuse
 import synth
 from enhance import BUTTONS, PLATE, same_gift
-from ocr import read
+from ocr import read, read_line
 from vision import find
 
 OPEN = "share/mirror/shop/sell_gift_assets.png"
@@ -21,7 +21,7 @@ KEEP_NAMES = ("针与线", "烟斗")
 
 
 def is_open(color):
-    return "售卖" in fuse.text(color, (590, 110, 1330, 200))
+    return "售卖" in read_line(color, (590, 110, 1330, 200))
 
 
 def funds(color):
@@ -35,11 +35,13 @@ def sellable(color):
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
     slots = synth.find_slots(color, COLUMN_X, COLUMN_STEP, top=320)
     return [(tier, point) for tier, point in slots
-            if TOP <= point[1] <= BOTTOM and not fuse.label(gray, point)]
+            if TOP <= point[1] <= BOTTOM and not fuse.label(gray, point, tier)]
 
 
 def keep(name):
     """選到的飾品名稱是不能賣的（讀不到也當作不能賣）。"""
+    if "针与线" in name and ("脏" in name or "污" in name):
+        return False  # 2 級「脏污的针与线」可以賣
     return (not name or "?" in name or "？" in name or any(k in name for k in KEEP_NAMES)
             or any(same_gift(target, name) for target, *_ in synth.TARGETS))
 

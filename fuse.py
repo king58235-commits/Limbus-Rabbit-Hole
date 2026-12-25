@@ -9,13 +9,14 @@
 - 每次合成 4 級都勾「祈愿」（5 星芒），可在 settings.json 關掉（使用者 12/23）；合 3、2 級不勾（使用者 12/25）
 - 往下合也湊不出 4 級時，不把 2 級、1 級白白合掉
 """
+import re
 import unicodedata
 
 import cv2
 import numpy as np
 
 import synth
-from ocr import read
+from ocr import read, read_line
 from vision import find
 
 TARGET_KEYWORD = {"呼吸法": "poise", "沉沦": "sinking"}
@@ -32,11 +33,11 @@ def text(color, box):
 
 def kind(gray, color):
     """回傳 'result' / 'confirm' / 'keyword' / 'main' / 'shop' / None。"""
-    if "获得" in text(color, (600, 235, 1300, 315)):
+    if "获得" in read_line(color, (600, 235, 1300, 315)):
         return "result"
-    if "是否合成" in text(color, (700, 730, 1250, 795)):
+    if "是否合成" in read_line(color, (700, 730, 1250, 795)):
         return "confirm"
-    title = text(color, (590, 110, 1330, 190))
+    title = read_line(color, (590, 110, 1330, 190))
     if "关键词" in title:
         return "keyword"
     if "合成E.G.O" in title:
@@ -46,10 +47,10 @@ def kind(gray, color):
     return None
 
 
-def label(gray, center):
+def label(gray, center, tier):
     """格子裡是不能用的飾品回傳 'protected'，目標回傳名稱，其他回傳 None。"""
     # 煙斗在不同位置只有 0.81~0.89，其他飾品都不到 0.6（12/23 實測）
-    if any(synth.slot_has(gray, center, image, 0.7) for image in synth.PROTECTED.values()):
+    if any(tier == level and synth.slot_has(gray, center, image, 0.7) for image, level in synth.PROTECTED.values()):
         return "protected"
     return next((n for n, _, image in synth.TARGETS if synth.slot_has(gray, center, image)), None)
 
@@ -57,7 +58,7 @@ def label(gray, center):
 def visible_gifts(color):
     """目前畫面看得到的飾品 [(等級, 標籤, 位置)]。"""
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
-    return [(tier, label(gray, center), center) for tier, center in synth.find_slots(color)]
+    return [(tier, label(gray, center, tier), center) for tier, center in synth.find_slots(color)]
 
 
 class GiftList:
@@ -116,15 +117,16 @@ def decide(gifts):
     """gifts 是 [(等級, 標籤, 位置)]。
     回傳 (動作, 說明, 要放的位置, 關鍵詞)。動作：iv / make3 / make2 / done / stop。"""
     owned = {name for _, name, _ in gifts if name and name != "protected"}
-    materials = {tier: [spot for t, name, spot in gifts if t == tier and not name] for tier in (1, 2, 3)}
+    materials = {tier: [spot for t, name, spot in gifts if t == tier and not name] for tier in (1, 2, 3, 4)}
     have = {t: len(v) for t, v in materials.items()}
-    info = f"III {have[3]}、II {have[2]}、I {have[1]}，已有目標：{'、'.join(sorted(owned)) or '無'}"
+    info = f"非目標 IV {have[4]}、III {have[3]}、II {have[2]}、I {have[1]}，已有目標：{'、'.join(sorted(owned)) or '無'}"
     missing = [(n, keyword) for n, keyword, _ in synth.TARGETS if n not in owned]
     if not missing:
         return "done", "四件目標都有了。" + info, [], None
     name, keyword = missing[0]
-    if have[3] >= 2 and have[2] >= 1:
-        return "iv", f"缺 {name}，用 2 件 III + 1 件 II。{info}", materials[3][:2] + materials[2][:1], keyword
+    big = materials[3] + materials[4]  # 3 級不夠時，抽歪或買到的非目標 4 級也能放
+    if len(big) >= 2 and have[2] >= 1:
+        return "iv", f"缺 {name}，用 2 件 III + 1 件 II。{info}", big[:2] + materials[2][:1], keyword
     if not plan_all(have, 1)[0]:
         return "stop", f"缺 {name}，材料全部往上合也湊不出 4 級，停下。{info}", [], None
     if have[2] >= 3:
@@ -140,6 +142,22 @@ def tooltip(color):
     return int(((area[..., 2] > 120) & (area[..., 1] < 25) & (area[..., 0] < 25)).sum()) > 5000
 
 
+def thumb(color):
+    """清單捲軸的 (上緣, 下緣)；沒有捲軸（一頁就放得下）或被擋住回傳 None。最上面是 331，最下面是 716。"""
+    area = color[310:745, 1668:1706].astype(int)
+    light = ((area.min(axis=2) > 95) & (area[..., 2] > 150)).mean(axis=1) > 0.45
+    rows = np.where(light)[0]
+    if len(rows) < 25 or rows.max() - rows.min() > 55:
+        return None
+    return int(rows.min() + 310), int(rows.max() + 310)
+
+
+def at_top(color, header=True):
+    """清單是不是在最上面：捲軸在頂端；沒有捲軸時要看得到「所持E.G.O饰品」（強化、售賣畫面沒有這行字）。"""
+    bar = thumb(color)
+    return bar[0] <= 338 if bar else not header or "所持" in read_line(color, (955, 322, 1200, 368))
+
+
 SLOTS = [(758, 528), (550, 320), (342, 528)]  # 左邊轉盤的三個材料格
 
 
@@ -150,10 +168,12 @@ def filled(gray):
 
 def plan_all(have, missing):
     """照 decide 的規則一路合下去，回傳 (合得出幾件 4 級, 剩下的材料)。have 是 {等級: 件數}。"""
-    have, made = dict(have), 0
+    have, made = {4: 0, **have}, 0
     while made < missing:
-        if have[3] >= 2 and have[2] >= 1:
-            have[3] -= 2
+        if have[3] + have[4] >= 2 and have[2] >= 1:
+            three = min(have[3], 2)
+            have[3] -= three
+            have[4] -= 2 - three
             have[2] -= 1
             made += 1
         elif have[2] >= 3:
@@ -167,13 +187,13 @@ def plan_all(have, missing):
     return made, have
 
 
-SELL_VALUE = {3: 100, 2: 100, 1: 70}  # 保守估計；實測 3、2 級約 130，1 級 80
+SELL_VALUE = {4: 180, 3: 125, 2: 95, 1: 70}  # 實際看過：4 級 187~200、3 級 126~138、2 級 99、1 級 71~83（殘影較低，1 級 50）
 
 
 def count(gifts):
     """清單 → (可用材料 {等級: 件數}, 還缺幾件目標)。"""
     owned = {name for _, name, _ in gifts if name and name != "protected"}
-    have = {t: sum(1 for tier, name, _ in gifts if tier == t and not name) for t in (1, 2, 3)}
+    have = {t: sum(1 for tier, name, _ in gifts if tier == t and not name) for t in (1, 2, 3, 4)}
     return have, len(synth.TARGETS) - len(owned)
 
 
@@ -191,16 +211,21 @@ def gap(have, missing):
     return 20, 0, 0
 
 
+def two_only(have, missing):
+    """只補 2 級（三合一變 3 級）要幾件才合得齊。"""
+    return next(n for n in range(60) if plan_all({**have, 2: have[2] + n}, missing)[0] == missing)
+
+
 def buy_plan(have, missing, goods, money, keep):
     """只買這一頁就能合齊時，回傳最便宜的買法（goods 的子集合）；不行回傳 None。
 
-    goods 是 [(等級, 價格, 位置)]。keep 是強化要留的錢，不足的可以靠賣剩下的材料補。"""
-    shelf = {t: sorted((g for g in goods if g[0] == t), key=lambda g: g[1]) for t in (1, 2, 3)}
+    goods 是 [(等級, 價格, 位置)]，非目標 4 級當 3 級用。keep 是強化要留的錢，不足的可以靠賣剩下的材料補。"""
+    shelf = {t: sorted((g for g in goods if min(g[0], 3) == t), key=lambda g: g[1]) for t in (1, 2, 3)}
     best = None
     for three in range(len(shelf[3]) + 1):
         for two in range(len(shelf[2]) + 1):
             for one in range(len(shelf[1]) + 1):
-                made, left = plan_all({3: have[3] + three, 2: have[2] + two, 1: have[1] + one}, missing)
+                made, left = plan_all({**have, 3: have[3] + three, 2: have[2] + two, 1: have[1] + one}, missing)
                 chosen = shelf[3][:three] + shelf[2][:two] + shelf[1][:one]
                 cost = sum(g[1] for g in chosen)
                 if (made == missing and cost <= money and money - cost + value(left) >= keep
@@ -216,17 +241,22 @@ def wish_box(gray):
     return (x0 + pos[0], y0 + pos[1]) if pos else None
 
 
+def wished(gray):
+    """「祈愿」已經打勾：框裡有白色勾（勾了 252 點，沒勾 0）。"""
+    return int((gray[745:770, 398:423] > 150).sum()) > 100
+
+
 def predicted_tier(color):
     """預期結果那列最前面的等級，I/II/III/IV；讀不到回傳 None。"""
-    words = read(color[PRED_BOX[1]:PRED_BOX[3], PRED_BOX[0]:PRED_BOX[2]]).txts or ()
-    for word in words:  # 順序不一定，也會讀成「Ⅲ」這種符號，甚至「ⅢI」
-        tier = unicodedata.normalize("NFKC", word).replace(" ", "").upper()
-        tier = tier.replace("L", "I").replace("1", "I").replace("|", "I")
-        if tier in ("I", "II", "III", "IV"):
-            return tier
-        if len(tier) > 3 and set(tier) == {"I"}:
-            return "III"
-    return None
+    # 「III」會讀成「Ⅲ」這種符號，甚至「ⅢI」
+    words = unicodedata.normalize("NFKC", read_line(color, PRED_BOX)).upper()
+    found = re.match(r"[IVL1|]+", words)
+    if not found:
+        return None
+    tier = re.sub(r"[L1|]", "I", found[0])
+    if tier in ("I", "II", "III", "IV"):
+        return tier
+    return "III" if set(tier) == {"I"} else None
 
 
 EXPECT = {"iv": "IV", "make3": "III", "make2": "II"}
@@ -245,4 +275,4 @@ def button(gray, box):
 
 
 def result_name(color):
-    return text(color, (480, 630, 750, 710))
+    return read_line(color, (480, 630, 750, 710))

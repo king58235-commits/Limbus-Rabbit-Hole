@@ -15,12 +15,13 @@ COLUMN_X, COLUMN_STEP = 966, 144   # 各欄等級徽章的左緣
 # 使用者指定的四件目標 -> (關鍵詞, 清單圖示)。合成順序沒有要求，
 # 唯一限制：第 4 層打王前要全部合出來並強化到 ++
 TARGETS = [
-    ("骄慢残片（呼吸石）", "呼吸法", "gift_breath_stone"),
-    ("蚕食残片（沉淪石）", "沉沦", "gift_sinking_stone"),
+    ("骄慢残片（呼吸石）", "呼吸法", "gift_breath_stone"),  # 同關鍵詞排在一起，中途只要換一次
     ("明镜止水", "呼吸法", "gift_still_water"),
+    ("蚕食残片（沉淪石）", "沉沦", "gift_sinking_stone"),
     ("美感", "沉沦", "gift_beauty"),
 ]
-PROTECTED = {"銳利的針與線": "needle_and_thread", "煙斗": "pipe"}
+# 不能動的飾品 -> (圖示, 等級)。2 級「脏污的针与线」圖案幾乎一樣，要靠等級分開
+PROTECTED = {"銳利的針與線": ("needle_and_thread", 3), "煙斗": ("pipe", 2)}
 
 
 def mark(name):
@@ -90,7 +91,7 @@ def plan(color):
     slots = find_slots(color)
     owned, protected, materials = set(), [], {2: [], 3: []}
     for tier, center in slots:
-        names = [label for label, image in PROTECTED.items() if slot_has(gray, center, image, 0.85)]
+        names = [label for label, (image, level) in PROTECTED.items() if tier == level and slot_has(gray, center, image, 0.7)]
         if names:
             protected.append((names[0], center))
         elif tier == 4:

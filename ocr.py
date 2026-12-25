@@ -21,6 +21,13 @@ def read(image):
     return engine()(image, use_det=True, use_cls=False, use_rec=True)
 
 
+def read_line(color, box):
+    """讀 box=(x0, y0, x1, y1) 裡的一行字。不先找文字位置，只要 0.02 秒；位置固定的標題、按鈕用這個。"""
+    x0, y0, x1, y1 = box
+    result = engine()(color[y0:y1, x0:x1], use_det=False, use_cls=False, use_rec=True)
+    return "".join(result.txts or ()).replace(" ", "")
+
+
 def read_negative_sanity(crop):
     """紅底理智必須讀到完整負數。價格讀法會丟掉負號，不能共用。"""
     image = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)

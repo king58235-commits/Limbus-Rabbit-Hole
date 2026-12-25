@@ -6,7 +6,7 @@ import cv2
 
 import synth
 from fuse import text
-from ocr import read_price
+from ocr import read_line, read_price
 from vision import ROOT, find, load_gray, match
 
 LIST = (950, 310, 1660, 760)        # 右側飾品清單
@@ -29,9 +29,9 @@ def button(gray, name):
 
 def kind(gray, color):
     """回傳 'confirm' / 'list' / 'shop' / None。"""
-    if button(gray, CONFIRM) and "进行强化" in text(color, (330, 740, 770, 805)):
+    if button(gray, CONFIRM) and "进行强化" in read_line(color, (330, 740, 770, 805)):
         return "confirm"
-    if button(gray, ENHANCE) and "强化" in text(color, (640, 110, 1280, 200)):
+    if button(gray, ENHANCE) and "强化" in read_line(color, (640, 110, 1280, 200)):
         return "list"
     if find(gray, OPEN, 0.88) and find(gray, "zh_cn/mirror/shop/leave_assets.png"):
         return "shop"
