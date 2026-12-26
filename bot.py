@@ -349,6 +349,7 @@ refreshes = 0    # 目前這間店刷了幾次
 stock = None        # 第 4 層補材料中：[可用材料 {等級: 件數}, 還缺幾件目標]
 stock_over = False  # 所有手段都用完了，重數一次還是不夠就放棄這一局
 expected = None     # 手段用完時，照買過的東西推算應該有的材料；重數要跟它一樣才能放棄
+one_plus = False    # 留 600 湊不齊四件，改成只留 300（只強化一件）
 recounts = 0        # 重數跟推算不一樣的次數
 abandon = False     # 四件湊不齊、打不贏：離開商店後放棄這一局（使用者 12/25）
 leaving = False  # 按過「離開」，下一個確認框才可以按
@@ -387,7 +388,10 @@ def shop(screen, color):
         return stock_up(screen, color)
     if current_floor() in CRAFT_FLOORS:  # 先數材料，夠了直接合，不夠才買
         return [(CRAFT, find(screen, "share/mirror/shop/fuse_gift_assets.png", 0.88))]
-    gift = max((g for g in shelf(color) if g[0] >= 3), default=None)
+    goods = shelf(color)
+    if current_floor() in (1, 2, 3):  # 非目標的 4 級要 400 多、只抵一件 3 級，不買（使用者 12/26）
+        goods = [g for g in goods if g[0] != 4 or missing_target(color, g[2])]
+    gift = max((g for g in goods if g[0] >= 3), default=None)
     if gift:
         buying = True
         return [(f"點 {gift[0]} 級飾品", gift[2])]
@@ -449,7 +453,7 @@ def missing_target(color, point):
 
 def stock_up(screen, color):
     """第 4 層材料不夠合四件：買、刷新，直到湊齊或真的沒有辦法（使用者 12/25）。"""
-    global buying, stock, stock_over, expected
+    global buying, stock, stock_over, expected, one_plus
     money, price = read_price(color, SHOP_FUNDS), refresh_price(color)
     if money is None or price is None:
         print("  讀不到經費或刷新價格")
@@ -457,7 +461,7 @@ def stock_up(screen, color):
     craft = [(CRAFT, find(screen, "share/mirror/shop/fuse_gift_assets.png", 0.88))]
     have, missing = stock
     three, two, left = fuse.gap(have, missing)
-    keep = 2 * enhance.PLUS_COST          # 兩件強化要 600
+    keep = enhance.PLUS_COST * (1 if one_plus else 2)  # 兩件強化要 600
     goods = sorted(shelf(color), key=lambda g: g[1])
     plan = fuse.buy_plan(have, missing, goods, money, keep)
     if not three and not two and not plan:  # 材料夠了，也沒有「多買一件、少合掉可以賣的」這種計畫要做完
@@ -486,8 +490,12 @@ def stock_up(screen, color):
     after = money - price
     button = find(screen, "share/mirror/shop/refresh_assets.png", 0.8)
     if button and refreshes < STOCK_REFRESH_LIMIT and after >= 0 and (
-            after >= settings.get("stock_keep_money") or room - price >= CHEAPEST_GIFT):
+            after >= min(settings.get("stock_keep_money"), keep) or room - price >= CHEAPEST_GIFT):
         return [(f"刷新（第 {refreshes + 1} 次，{price}）", button)]
+    if not one_plus and settings.get("on_one_plus") == settings.FIGHT:
+        print("  留兩件強化的錢湊不齊四件，改成只留一件的（300）")
+        one_plus = True
+        return stock_up(screen, color)
     print("  買不起也刷不起了，重數一次材料")
     stock, stock_over, expected = None, True, (dict(have), missing)
     return craft
@@ -1421,6 +1429,9 @@ def run_battle(hwnd, portrait):
         finish_turn(hwnd)
         return
     color = grab(hwnd)[1]
+    x0, y0, x1, y1 = box
+    sanity = read_negative_sanity(color[y0:y1, x0:x1])
+    print(f"  第 {read_price(color, TURN_BOX)} 回合，理智 {read_price(color, box) if sanity is None else sanity}")
     if overclock_card(color) and not start_lit(color):
         print("  空洞已經超頻放進技能格，直接選它")
     else:
@@ -1484,6 +1495,7 @@ def p_chose_ego(hwnd):
     """第一次 P 有沒有選到 EGO。集中戰超頻動畫常蓋住「EGO」字樣，改看上方有沒有亮起一般技能。
 
     選到 EGO 時實測都是 0，所以只要有一點亮就當成沒選到：多按一次 P 也打得出 EGO。"""
+    seen = 0
     for _ in range(8):  # 火焰動畫有時會蓋住卡片，多看幾次
         color = snapshot(hwnd, "battle_3_after_p")
         if ego_ready(color):
@@ -1492,7 +1504,11 @@ def p_chose_ego(hwnd):
             return False
         glow = other_skill_glow(color)
         if glow is not None and start_lit(color):
-            return glow < 0.01
+            if glow >= 0.01:
+                return False
+            seen += 1
+            if seen == 2:  # 連續兩張都沒亮才算，動畫剛開始時可能還沒亮起來
+                return True
         pause(0.25)
     return False
 
@@ -1571,7 +1587,7 @@ def start_turn(hwnd):
 
 
 def damage_lit(color):
-    """右側「伤害」按鈕亮著。紅底比例：亮著 0.26 以上，沒亮 0。
+    """右側「伤害」按鈕亮著：比上面「胜率」那排紅很多。只比兩排的差別，畫面偏暗的電腦也認得出來。
 
     範本認到的是沒亮的那一排，只拿它的左右位置；兩排的高度固定。"""
     gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
@@ -1579,8 +1595,8 @@ def damage_lit(color):
     if not found:
         return False
     x = int(found[0])
-    area = color[858:898, x - 30:x + 60].astype(int)
-    return bool(((area[..., 2] > 150) & (area[..., 1] < 90)).mean() > 0.12)
+    upper, lower = (color[y - 20:y + 20, x - 30:x + 60, 2].mean() for y in (819, 878))
+    return bool(lower > 1.3 * upper)
 
 
 def finish_turn(hwnd, damage=False):
@@ -2339,9 +2355,9 @@ def run_boss_failed(hwnd):
 
 def new_run():
     """重新開局前把上一局留下的狀態歸零。"""
-    global node_clicks, map_drags, buying, refreshes, leaving, boss_retries, crafted, stock, stock_over, abandon, recounts
+    global node_clicks, map_drags, buying, refreshes, leaving, boss_retries, crafted, stock, stock_over, abandon, recounts, one_plus
     node_clicks = map_drags = refreshes = boss_retries = 0
-    buying = leaving = crafted = stock_over = abandon = False
+    buying = leaving = crafted = stock_over = abandon = one_plus = False
     stock, recounts = None, 0
     floor_map.forget()
     deselected.clear()
