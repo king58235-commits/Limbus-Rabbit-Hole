@@ -70,13 +70,28 @@ def list_floor(color):
     return int(found[1]) if found else None
 
 
+def list_items(color):
+    """观测清單目前看得到的字 [((x, y), 文字)]。"""
+    x0, y0, x1, y1 = LIST_AREA
+    result = read(color[y0:y1, x0:x1])
+    return [(box.mean(axis=0) + (x0, y0), text.replace(" ", ""))
+            for box, text in zip(result.boxes, result.txts or ())] if result.txts else []
+
+
+CARD_ABOVE_NAME = 270  # 名字往上這麼高才是卡包的上緣
+
+
+def hidden_top(keyword, color):
+    """這個卡包的上半截有幾像素捲到畫面外了，完整看得到回傳 0。"""
+    y = next((int(y) for (_, y), text in list_items(color) if keyword in text), None)
+    return 0 if y is None else max(LIST_AREA[1] + CARD_ABOVE_NAME - y, 0)
+
+
 def find_in_list(keyword, color):
     """观测清單目前看得到的這個卡包，回傳 (包名, 卡片位置)；沒有回傳 None。
     標着「无法选择」＝已經在外面的可選卡包裡（使用者 12/23），位置回傳 None。"""
-    x0, y0, x1, y1 = LIST_AREA
-    result = read(color[y0:y1, x0:x1])
-    items = [(box.mean(axis=0) + (x0, y0), text.replace(" ", ""))
-             for box, text in zip(result.boxes, result.txts or ())] if result.txts else []
+    y0 = LIST_AREA[1]
+    items = list_items(color)
     for (x, y), text in items:
         # 名字在卡片下緣，「无法选择」在上緣
         blocked = any("无法选" in other and abs(cx - x) < 80 and 0 < y - cy < 260

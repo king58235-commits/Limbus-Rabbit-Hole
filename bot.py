@@ -753,27 +753,47 @@ def run_observe(hwnd):
     """观测清單：捲到目標卡包，點它並按「确认」。"""
     floor, area = current_floor(), (1310, 600)
 
+    def view(color):
+        x0, y0, x1, y1 = theme_pack.LIST_AREA
+        return cv2.cvtColor(color[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+
     def scroll(notches):
+        """遊戲一次滾輪訊號只捲一格（32 像素），要捲幾格就送幾次。"""
         control.require_ready(hwnd)
         control.move_to(hwnd, *area)
-        pause(0.1)
-        control.wheel(hwnd, notches)
+        for _ in range(abs(notches)):
+            pause(0.05)
+            control.wheel(hwnd, 1 if notches > 0 else -1)
+        pause(0.35)
+
+    def same_view(a, b):
+        return cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] > 0.97
 
     shown = theme_pack.list_floor(snapshot(hwnd, "observe_scan"))
     if shown != floor:
         sys.exit(f"观测清單寫的是第 {shown} 層，記錄是第 {floor} 層，不選。畫面在 debug/observe_scan.png。")
 
     # 首選整份清單都找不到，才找備用。
-    # 先一次捲兩格快速找；跳過頭漏掉的話，再一格一格掃第二遍
-    for keyword, speed in [(k, s) for k in theme_pack.WANTED.get(floor, []) for s in (2, 1)]:
+    # 一頁高 560 像素＝17 格，一次捲 15 格不會跳過整排；辨識漏字的話，再一次 4 格掃第二遍
+    for keyword, speed in [(k, s) for k in theme_pack.WANTED.get(floor, []) for s in (15, 4)]:
         print(f"  在觀測清單找「{keyword}」")
-        scroll(30)  # 回最上面
-        pause(0.8)
+        before = view(grab(hwnd)[1])
+        for _ in range(15):  # 回最上面，捲到不會動為止
+            scroll(15)
+            now = view(grab(hwnd)[1])
+            if same_view(before, now):
+                break
+            before = now
         patch = theme_pack.position_patch(floor, keyword, snapshot(hwnd, "observe_top"))
         previous, same = None, 0
         for _ in range(60):
             color = snapshot(hwnd, "observe_scan")
             found = theme_pack.find_in_list(keyword, color)
+            hidden = theme_pack.hidden_top(keyword, color) if found else 0
+            if hidden:  # 卡包上半截在畫面外，看不到「无法选择」和圖案，往回捲到整張露出來
+                scroll(-(-hidden // 32))
+                color = snapshot(hwnd, "observe_scan")
+                found = theme_pack.find_in_list(keyword, color)
             if found:
                 if found[1] is None:
                     # 再找下去會花星芒買備用的
@@ -787,14 +807,12 @@ def run_observe(hwnd):
                 pause(1.0)
                 confirm_observe(hwnd)
                 return
-            x0, y0, x1, y1 = theme_pack.LIST_AREA
-            view = cv2.cvtColor(color[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-            same = same + 1 if previous is not None and cv2.absdiff(view, previous).mean() < 1 else 0
+            now = view(color)
+            same = same + 1 if previous is not None and same_view(previous, now) else 0
             if same >= 2:
                 break  # 捲不動了
-            previous = view
+            previous = now
             scroll(-speed)
-            pause(0.25)
     sys.exit("观测清單捲到底也沒找到目標卡包，請手動選。畫面在 debug/observe_scan.png。")
 
 
@@ -1685,6 +1703,11 @@ def observe_replace(screen, color):
     return []
 
 
+VICTORY = "打贏了"                    # 戰鬥結束閃 VICTORY，不點的話要等播報員講完（使用者 12/26）
+VICTORY_AREA = (670, 430, 1280, 670)
+VICTORY_SKIP = (960, 900)             # 空白處；點完會先載入，不會按到下一個畫面
+
+
 def recognize(screen, color):
     # 治療畫面右下的「离开」長得像商店的，要先認標題
     if heal.is_heal_screen(screen):
@@ -1712,6 +1735,8 @@ def recognize(screen, color):
             return title, actions
     if find_bus(screen):  # 公車被左上角的樓層名稱蓋住
         return "地圖", map_screen(screen, color)
+    if find_mark(screen, "victory", VICTORY_AREA, 0.7):
+        return VICTORY, [("點兩下，跳過播報員", VICTORY_SKIP)]
     return None, None
 
 
@@ -2589,6 +2614,13 @@ def main():
             print(f"畫面：{title or '無法辨識'}")
             for label, point in actions or ():
                 print(f"  {'點擊' if args.live else '打算點'}：{label} {point}")
+        if args.live and title == VICTORY:
+            for _ in range(2):
+                click(hwnd, VICTORY_SKIP)
+                pause(0.3)
+            pause(1.5)  # 還在的話下一圈再點，不算「畫面一直沒變」
+            last = state
+            continue
         if args.live and actions:
             repeat = repeat + 1 if state == last else 1
             if repeat > (10 if title == "事件" else MAX_REPEAT):
